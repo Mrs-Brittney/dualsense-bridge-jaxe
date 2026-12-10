@@ -532,11 +532,76 @@ static void TestHaptics() {
     CHECK(h[1] == (a[1] & ~0x03) && h[3] == 0 && h[4] == 0 && memcmp(h + 5, a + 5, 43) == 0 && h[2] == a[2], "audioHaptics report bytes");
 }
 
+// The 038eb11 field run: jaxe maps the title as a jaxe-image-<hash>.dll in its
+// cache folder, next to small jaxe-image DLLs the title ships, plus libxess.
+static void TestFieldJaxeImage() {
+    const wchar_t* kExcl = L"libxess*,amd_fidelityfx*,nvngx*,sl.*,dstorage*,d3d12*";
+    const wchar_t* cache = L"C:\\Users\\123\\AppData\\Local\\jaxe\\cache\\images";
+    const wchar_t* title = L"C:\\Users\\123\\AppData\\Local\\jaxe\\cache\\images\\jaxe-image-b99f876b74d4a77f.dll";
+    CHECK(PathUnderDir(title, cache), "the title path is under the jaxe cache folder");
+    //                name                                base               size        x64  sys   exec  exe    underJaxe jaxeCache
+    ModuleEntry f[7] = {
+        { L"jaxe.exe",                         0x7FF6E4A30000ull, 0x30BA000ull, true, false, true, true,  true,  false },
+        { L"jaxe-image-2d3fbea0ca5034e7.dll",  0x7FFAE7360000ull, 0xDE000ull,   true, false, true, false, false, true  },
+        { L"jaxe-image-45d7eba75627fecc.dll",  0x7FFAE1190000ull, 0xF4000ull,   true, false, true, false, false, true  },
+        { L"jaxe-image-b99f876b74d4a77f.dll",  0x7FF9FF4A0000ull, 0xB06D000ull, true, false, true, false, false, true  },
+        { L"amdxc64.dll",                      0x7FFA23210000ull, 0x878C000ull, true, true,  true, false, false, false },
+        { L"libxess.dll",                      0x7FF9F8E10000ull, 0x4A3B000ull, true, false, true, false, true,  false },
+        { L"amd_fidelityfx_upscaler_dx12.dll", 0x7FFA0D3B0000ull, 0x36FF000ull, true, false, true, false, true,  false },
+    };
+    TitleRules o; // the old ini: Module=game_scarlett_master.exe, ImageSize=0xB06C200, no BuildHash key (default)
+    o.want = L"game_scarlett_master.exe"; o.imageSize = 0xB06C200; o.selfName = L"DualSenseBridge.asi";
+    o.excludeList = kExcl; o.applyRva = 0xC16250; o.slotRva = 0x65F1CF0; o.buildHash = L"b99f876b74d4a77f";
+    o.allowFallback = false;
+    TitlePick pk;
+    int i = SelectTitleModule(f, 7, o, &pk);
+    CHECK(i == 3 && pk.how == TITLE_BY_NAME && pk.byHash, "old ini: the jaxe-image dll is chosen at once via the default BuildHash (i=%d)", i);
+    o.buildHash = L""; // even with no BuildHash at all
+    i = SelectTitleModule(f, 7, o, &pk);
+    CHECK(i == -1, "old ini, no BuildHash: nothing during the prefer-name window (i=%d)", i);
+    o.allowFallback = true;
+    i = SelectTitleModule(f, 7, o, &pk);
+    CHECK(i == 3 && pk.how == TITLE_BY_SIZE, "old ini, no BuildHash: chosen by fallback after the window (i=%d how=%d)", i, pk.how);
+    CHECK(FallbackReject(f[3], o) == REJ_NONE && FallbackReject(f[5], o) == REJ_EXCLUDED && FallbackReject(f[4], o) == REJ_EXCLUDED,
+          "fallback: jaxe-image accepted, libxess and the system amdxc64 rejected");
+    ModuleEntry c = f[3]; c.underJaxe = true; c.system = true; c.name = L"libxess_cached.dll";
+    CHECK(FallbackReject(c, o) == REJ_NONE, "a module in jaxe's cache folder is never excluded (jaxe folder, system, FallbackExclude)");
+    c.jaxeCache = false;
+    CHECK(FallbackReject(c, o) == REJ_EXCLUDED, "...the same module outside the cache would be");
+
+    TitleRules d; // the new defaults
+    d.want = L"jaxe-image-*.dll;game_scarlett_master.exe"; d.buildHash = L"b99f876b74d4a77f"; d.imageSize = 0;
+    d.selfName = L"DualSenseBridge.asi"; d.excludeList = kExcl; d.applyRva = 0xC16250; d.slotRva = 0x65F1CF0; d.allowFallback = false;
+    i = SelectTitleModule(f, 7, d, &pk);
+    CHECK(i == 3 && pk.how == TITLE_BY_NAME && pk.byHash && pk.nameMatches == 1 && pk.nameRejected == 2,
+          "new defaults: chosen by name at once; the small jaxe-image DLLs fail the hint fit (i=%d m=%d r=%d)", i, pk.nameMatches, pk.nameRejected);
+    CHECK(NamedReject(f[1], d) == REJ_HINTS, "a glob match is still subject to the hint fit");
+    d.buildHash = L"0000000000000000"; // another build: no name has the prefix
+    ModuleEntry g[8]; for (int k = 0; k < 7; ++k) g[k] = f[k];
+    g[7] = { L"jaxe-image-aaaaaaaaaaaaaaaa.dll", 0x7FF900000000ull, 0x7000000ull, true, false, true, false, false, true };
+    i = SelectTitleModule(g, 8, d, &pk);
+    CHECK(i == 3 && pk.nameMatches == 2 && !pk.byHash, "several fitting jaxe-images, no hash: the larger fitting one, count reported (i=%d m=%d)", i, pk.nameMatches);
+    g[7].size = 0xC000000;
+    i = SelectTitleModule(g, 8, d, &pk);
+    CHECK(i == 7, "...the larger fitting image wins (i=%d)", i);
+    d.buildHash = L"B99F876B74D4A77F";
+    i = SelectTitleModule(g, 8, d, &pk);
+    CHECK(i == 3 && pk.byHash, "BuildHash (case-insensitive) beats a larger match (i=%d)", i);
+    d.want = L"game_scarlett_master.exe;jaxe-image-*.dll"; d.buildHash = L"";
+    g[7].name = L"Game_Scarlett_Master.exe";
+    i = SelectTitleModule(g, 8, d, &pk);
+    CHECK(i == 7, "without a hash, the earlier pattern wins (i=%d)", i);
+    CHECK(NamePatternIndex(L"jaxe-image-x.dll", L"a.exe; jaxe-image-*.dll") == 1 && NamePatternIndex(L"b.exe", L"a.exe;jaxe-image-*.dll") == -1 &&
+          NamePatternIndex(L"A.EXE", L"a.exe") == 0, "pattern index");
+}
+
 // Title-module selection: Module name first, then the largest big x64 module.
 static void TestTitleSelection() {
     CHECK(ImageSizeAccepts(0, 0x1234) && ImageSizeAccepts(0xB06C000, 0xB06C000) && !ImageSizeAccepts(0xB06C000, 0xB06B000) &&
-          ImageSizeAccepts(0xB06C200, 0xB06C000) && ImageSizeAccepts(0xB06C200, 0x4000000) && !ImageSizeAccepts(0xB06C200, 0xB06D000),
-          "ImageSize: 0 = any, page-aligned = exact, otherwise upper bound");
+          ImageSizeAccepts(0xB06C200, 0xB06C000) && ImageSizeAccepts(0xB06C200, 0xB06D000) && ImageSizeAccepts(0xB06C200, 0xB07C200) &&
+          !ImageSizeAccepts(0xB06C200, 0xB07D000) && ImageSizeAccepts(0xB06C200, 0xB05C200) && !ImageSizeAccepts(0xB06C200, 0xB05B000) &&
+          !ImageSizeAccepts(0xB06C200, 0x4000000),
+          "ImageSize: 0 = any, page-aligned = exact, otherwise +-64 KiB (old default 0xB06C200 accepts the real 0xB06D000)");
     CHECK(EqualNoCase(L"GAME_Scarlett_Master.EXE", L"game_scarlett_master.exe") && !EqualNoCase(L"game.exe", L"game.ex"),
           "case-insensitive name match");
     CHECK(EqualNoCase(PathFileName(L"D:\\jaxe\\data\\game_scarlett_master.exe"), L"game_scarlett_master.exe") &&
@@ -560,9 +625,9 @@ static void TestTitleSelection() {
     R.imageSize = 0xB06C200;
     i = SelectTitleModule(m, 6, R, &how, &rej);
     CHECK(i == 4 && how == TITLE_BY_NAME, "jaxe's IMAGE_MAX as ImageSize is an upper bound and still matches");
-    R.imageSize = 0xA000100;
+    R.imageSize = 0x6000100;
     i = SelectTitleModule(m, 6, R, &how, &rej);
-    CHECK(i == 5 && how == TITLE_BY_SIZE && rej == 1, "name rejected by the ImageSize bound falls back (i=%d rej=%d)", i, rej);
+    CHECK(i == 5 && how == TITLE_BY_SIZE && rej == 1, "name rejected by the ImageSize tolerance falls back (i=%d rej=%d)", i, rej);
     R.imageSize = 0; R.want = L"other.exe";
     i = SelectTitleModule(m, 6, R, &how, &rej);
     CHECK(i == 4 && how == TITLE_BY_SIZE, "no name match: .exe over the larger-or-equal dll (i=%d)", i);
@@ -587,6 +652,8 @@ static void TestTitleSelection() {
     ModuleEntry xe = { L"libxess.dll", 0x7FF9F8E10000ull, 0x4A3B000ull, true, false, true, false, true };
     CHECK(FallbackReject(xe, R) == REJ_EXCLUDED, "field case: libxess under bin\\xess is rejected as excluded");
     xe.underJaxe = false; R.excludeList = L"";
+    CHECK(FallbackReject(xe, R) == REJ_IMAGESIZE, "libxess, not under jaxe and not on the list: refused by the old ImageSize");
+    R.imageSize = 0;
     CHECK(FallbackReject(xe, R) == REJ_HINTS, "libxess, not under jaxe and not on the list: still rejected, hints do not fit");
     R.applyRva = 0; R.slotRva = 0;
     CHECK(FallbackReject(xe, R) == REJ_NONE, "libxess would pass with no checks at all (proves each check does the work)");
@@ -618,6 +685,7 @@ static void TestTitleSelection() {
     CHECK(GlobMatchNoCase(L"libxess*", L"LibXess.dll") && GlobMatchNoCase(L"sl.*", L"sl.interposer.dll") &&
           !GlobMatchNoCase(L"sl.*", L"slx.dll") && GlobMatchNoCase(L"d3d12*", L"D3D12Core.dll") && GlobMatchNoCase(L"a?c", L"abc") &&
           !GlobMatchNoCase(L"a?c", L"ac") && GlobMatchNoCase(L"*", L"x") && !GlobMatchNoCase(L"abc", L"abcd"), "glob matching");
+    TestFieldJaxeImage();
     CHECK(NameInList(L"nvngx_dlssg.dll", L"libxess*, nvngx* ;dstorage*") && !NameInList(L"game.exe", L"libxess*,nvngx*") &&
           !NameInList(L"game.exe", L"") && NameInList(L"dstorage.dll", L" dstorage* "), "exclude list parsing");
 

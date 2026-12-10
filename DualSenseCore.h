@@ -983,11 +983,14 @@ static inline bool ParsePe64(const BYTE* h, size_t avail, PeView* pe) {
 // these helpers are pure so the selection rules have host tests.
 
 // [GameHook] ImageSize: 0 = no check; page-aligned = SizeOfImage must equal it;
-// anything else (e.g. jaxe's IMAGE_MAX 0xB06C200) = an upper bound.
+// anything else (e.g. 0xB06C200, jaxe's IMAGE_MAX and our old default) =
+// SizeOfImage within +-64 KiB of it (the real 1.0.2.1 image is 0xB06D000).
+static constexpr uint64_t kImageSizeTolerance = 0x10000;
 static inline bool ImageSizeAccepts(uint64_t cfg, uint64_t sizeOfImage) {
     if (cfg == 0) return true;
     if ((cfg & 0xFFFu) == 0) return sizeOfImage == cfg;
-    return sizeOfImage <= cfg;
+    uint64_t d = sizeOfImage > cfg ? sizeOfImage - cfg : cfg - sizeOfImage;
+    return d <= kImageSizeTolerance;
 }
 
 static inline bool EqualNoCase(const wchar_t* a, const wchar_t* b) {
@@ -1062,6 +1065,7 @@ struct ModuleEntry {
     bool           hasExec   = true;  // has an executable section
     bool           exe       = false; // not a DLL (IMAGE_FILE_DLL clear)
     bool           underJaxe = false; // under jaxe.exe's folder (incl. its bin\ subtree)
+    bool           jaxeCache = false; // under %LOCALAPPDATA%\jaxe\cache\images (jaxe's mapped title images): never excluded
 };
 
 enum { TITLE_BY_NAME = 1, TITLE_BY_SIZE = 2 };
@@ -1081,7 +1085,8 @@ static inline const char* TitleRejectText(int r) {
 }
 
 struct TitleRules {
-    const wchar_t* want        = L"";   // [GameHook] Module
+    const wchar_t* want        = L"";   // [GameHook] Module: ';'/','-separated names, '*' and '?' globs
+    const wchar_t* buildHash   = L"";   // [GameHook] BuildHash: a name containing it counts as named, and wins
     uint64_t       imageSize   = 0;     // [GameHook] ImageSize
     const wchar_t* selfName    = L"";   // our own .asi file name
     const wchar_t* excludeList = L"";   // [GameHook] FallbackExclude
@@ -1095,8 +1100,8 @@ struct TitleRules {
 static inline int FallbackReject(const ModuleEntry& m, const TitleRules& r) {
     if (!m.x64) return REJ_NOT_X64;
     if (m.size < kTitleMinSize) return REJ_TOO_SMALL;
-    if (m.system || m.underJaxe || EqualNoCase(m.name, L"jaxe.exe") || EqualNoCase(m.name, L"SDL3.dll") ||
-        (r.selfName && *r.selfName && EqualNoCase(m.name, r.selfName)) || NameInList(m.name, r.excludeList))
+    if (!m.jaxeCache && (m.system || m.underJaxe || EqualNoCase(m.name, L"jaxe.exe") || EqualNoCase(m.name, L"SDL3.dll") ||
+        (r.selfName && *r.selfName && EqualNoCase(m.name, r.selfName)) || NameInList(m.name, r.excludeList)))
         return REJ_EXCLUDED;
     if (!ImageSizeAccepts(r.imageSize, m.size)) return REJ_IMAGESIZE;
     if (!RvaHintsFit(m.size, r.applyRva, r.slotRva)) return REJ_HINTS;
@@ -1104,31 +1109,95 @@ static inline int FallbackReject(const ModuleEntry& m, const TitleRules& r) {
     return REJ_NONE;
 }
 
-// Picks the title: the x64 module named r.want (case-insensitive file name,
-// with an executable section, size accepted by ImageSize); else, only when
-// r.allowFallback, the best acceptable fallback: an .exe image over a .dll,
-// then the largest. Returns its index or -1. *how = TITLE_BY_NAME / _SIZE;
-// *nameRejected counts modules that had the wanted name but failed.
-static inline int SelectTitleModule(const ModuleEntry* m, int n, const TitleRules& r, int* how, int* nameRejected) {
-    int rejected = 0, best = -1;
-    if (r.want && *r.want)
-        for (int i = 0; i < n; ++i) {
-            if (!EqualNoCase(m[i].name, r.want)) continue;
-            if (m[i].x64 && m[i].hasExec && ImageSizeAccepts(r.imageSize, m[i].size)) {
-                if (how) *how = TITLE_BY_NAME;
-                if (nameRejected) *nameRejected = rejected;
-                return i;
-            }
-            ++rejected;
+// Index of the first pattern in `list` (',' / ';' separated globs) that
+// matches `name`, or -1.
+static inline int NamePatternIndex(const wchar_t* name, const wchar_t* list) {
+    if (!name || !list) return -1;
+    wchar_t pat[128];
+    const wchar_t* p = list;
+    int idx = 0;
+    while (*p) {
+        while (*p == L' ' || *p == L',' || *p == L';') ++p;
+        if (!*p) break;
+        size_t n = 0;
+        while (p[n] && p[n] != L',' && p[n] != L';') ++n;
+        size_t e = n; while (e > 0 && p[e - 1] == L' ') --e;
+        if (e > 0 && e < 128) {
+            for (size_t i = 0; i < e; ++i) pat[i] = p[i];
+            pat[e] = 0;
+            if (GlobMatchNoCase(pat, name)) return idx;
         }
+        ++idx;
+        p += n;
+    }
+    return -1;
+}
+
+// Does the file name contain the BuildHash prefix (case-insensitive)?
+static inline bool NameHasBuildHash(const wchar_t* name, const wchar_t* hash) {
+    return hash && *hash && NameContainsNoCase(name, hash);
+}
+
+// Is `m` a named candidate (Module pattern or BuildHash in its name)?
+static inline bool TitleNameMatches(const ModuleEntry& m, const TitleRules& r) {
+    return NamePatternIndex(m.name, r.want) >= 0 || NameHasBuildHash(m.name, r.buildHash);
+}
+
+// Why a named candidate is not usable (REJ_NONE = usable): x64, code section,
+// ImageSize, and the hints must fit. No size floor and no exclusions.
+static inline int NamedReject(const ModuleEntry& m, const TitleRules& r) {
+    if (!m.x64) return REJ_NOT_X64;
+    if (!ImageSizeAccepts(r.imageSize, m.size)) return REJ_IMAGESIZE;
+    if (!RvaHintsFit(m.size, r.applyRva, r.slotRva)) return REJ_HINTS;
+    if (!m.hasExec) return REJ_NO_EXEC;
+    return REJ_NONE;
+}
+
+struct TitlePick {
+    int  how          = 0;     // TITLE_BY_NAME / TITLE_BY_SIZE / 0
+    int  nameRejected = 0;     // named candidates that failed NamedReject
+    int  nameMatches  = 0;     // usable named candidates (> 1: the choice is logged)
+    bool byHash       = false; // the pick's name contains BuildHash
+};
+
+// Picks the title. Named stage first: usable modules matching a Module pattern
+// or containing BuildHash; the BuildHash one wins, then the earlier pattern,
+// then the larger image. Otherwise, only when r.allowFallback, the best
+// acceptable fallback: BuildHash in the name, then .exe over .dll, then the
+// largest. Returns the index or -1.
+static inline int SelectTitleModule(const ModuleEntry* m, int n, const TitleRules& r, TitlePick* pk) {
+    TitlePick t;
+    int best = -1, bestPat = 0; bool bestHash = false;
+    for (int i = 0; i < n; ++i) {
+        int pat = NamePatternIndex(m[i].name, r.want);
+        bool hash = NameHasBuildHash(m[i].name, r.buildHash);
+        if (pat < 0 && !hash) continue;
+        if (NamedReject(m[i], r) != REJ_NONE) { ++t.nameRejected; continue; }
+        ++t.nameMatches;
+        if (pat < 0) pat = 1 << 20;
+        bool better = best < 0 || (hash && !bestHash) ||
+                      (hash == bestHash && (pat < bestPat || (pat == bestPat && m[i].size > m[best].size)));
+        if (better) { best = i; bestPat = pat; bestHash = hash; }
+    }
+    if (best >= 0) { t.how = TITLE_BY_NAME; t.byHash = bestHash; if (pk) *pk = t; return best; }
     if (r.allowFallback)
         for (int i = 0; i < n; ++i) {
             if (FallbackReject(m[i], r) != REJ_NONE) continue;
-            if (best < 0 || (m[i].exe && !m[best].exe) || (m[i].exe == m[best].exe && m[i].size > m[best].size)) best = i;
+            bool hi = NameHasBuildHash(m[i].name, r.buildHash), hb = best >= 0 && NameHasBuildHash(m[best].name, r.buildHash);
+            if (best < 0 || (hi && !hb) ||
+                (hi == hb && ((m[i].exe && !m[best].exe) || (m[i].exe == m[best].exe && m[i].size > m[best].size)))) best = i;
         }
-    if (how) *how = best >= 0 ? TITLE_BY_SIZE : 0;
-    if (nameRejected) *nameRejected = rejected;
+    t.how = best >= 0 ? TITLE_BY_SIZE : 0;
+    if (best >= 0) t.byHash = NameHasBuildHash(m[best].name, r.buildHash);
+    if (pk) *pk = t;
     return best;
+}
+static inline int SelectTitleModule(const ModuleEntry* m, int n, const TitleRules& r, int* how, int* nameRejected) {
+    TitlePick t;
+    int i = SelectTitleModule(m, n, r, &t);
+    if (how) *how = t.how;
+    if (nameRejected) *nameRejected = t.nameRejected;
+    return i;
 }
 
 // Indices of up to `maxOut` modules larger than `minSize`, largest first (for

@@ -183,7 +183,8 @@ struct GameHookConfig {
     int      preferNameSec = 20;        // PreferNameSec: only the named module counts for this long, then fallbacks
     int      listModules  = 0;          // ListModules: log every loaded module (default 1 with TitleHook / LogEffects)
     wchar_t  fallbackExclude[512] = L"libxess*,amd_fidelityfx*,nvngx*,sl.*,dstorage*,d3d12*"; // FallbackExclude: file-name globs
-    wchar_t  module[128]  = L"game_scarlett_master.exe"; // Module: file name of the title module (case-insensitive)
+    wchar_t  module[256]  = L"jaxe-image-*.dll;game_scarlett_master.exe"; // Module: ';' list of file names / globs (case-insensitive)
+    wchar_t  buildHash[80] = L"b99f876b74d4a77f"; // BuildHash: prefix of the exe blake3; a module name containing it wins
     char     sig[512]     = "";         // ApplySignature: byte pattern, "48 8B ?? ..." (empty = hints only)
     bool Wanted() const { return triggers || lightbar || logEffects; }
 };
@@ -218,7 +219,8 @@ static void LoadGameHookConfig() {
     g_gh.applyRva    = ReadIniU64(S, L"ApplyRva",  d.applyRva);
     g_gh.slotRva     = ReadIniU64(S, L"SlotRva",   d.slotRva);
     g_gh.imageSize   = ReadIniU64(S, L"ImageSize", d.imageSize);
-    if (g_iniFound) GetPrivateProfileStringW(S, L"Module", d.module, g_gh.module, 128, g_iniPath);
+    if (g_iniFound) GetPrivateProfileStringW(S, L"Module", d.module, g_gh.module, 256, g_iniPath);
+    if (g_iniFound) GetPrivateProfileStringW(S, L"BuildHash", d.buildHash, g_gh.buildHash, 80, g_iniPath);
     if (g_iniFound) GetPrivateProfileStringW(S, L"FallbackExclude", d.fallbackExclude, g_gh.fallbackExclude, 512, g_iniPath);
     g_gh.preferNameSec = ReadIniInt(S, L"PreferNameSec", d.preferNameSec, 0, 600);
     g_gh.listModules   = ReadIniInt(S, L"ListModules", (g_gh.titleHook || g_gh.logEffects) ? 1 : 0, 0, 1);
@@ -234,11 +236,15 @@ static void LoadGameHookConfig() {
     g_outOpt.game.playerLeds = BYTE(g_gh.playerLeds);
     g_ghLoaded.store(true, std::memory_order_release);
     LogMsg("Config: GameHook Triggers=%d Lightbar=%d PlayerLeds=0x%02X Sdl=%d TitleHook=%d LogEffects=%d Layout=%s "
-           "ChainJaxeHook=%d UseRvaHints=%d ApplyRva=0x%llX SlotRva=0x%llX Module=%ls ImageSize=0x%llX PreferNameSec=%d ListModules=%d FallbackExclude=%ls Signature=%s ExclusiveOutput=%d",
+           "ChainJaxeHook=%d UseRvaHints=%d ApplyRva=0x%llX SlotRva=0x%llX Module=%ls BuildHash=%ls ImageSize=0x%llX PreferNameSec=%d ListModules=%d FallbackExclude=%ls Signature=%s ExclusiveOutput=%d",
            g_gh.triggers, g_gh.lightbar, g_gh.playerLeds, g_gh.sdl, g_gh.titleHook, g_gh.logEffects,
            g_gh.layout == GFX_LAYOUT_FLOATS ? "floats" : "bytes", g_gh.chainJaxe, g_gh.useRvaHints,
-           (unsigned long long)g_gh.applyRva, (unsigned long long)g_gh.slotRva, g_gh.module, (unsigned long long)g_gh.imageSize,
+           (unsigned long long)g_gh.applyRva, (unsigned long long)g_gh.slotRva, g_gh.module, g_gh.buildHash, (unsigned long long)g_gh.imageSize,
            g_gh.preferNameSec, g_gh.listModules, g_gh.fallbackExclude, g_gh.sig[0] ? "set" : "none", g_exclusiveOutput.load());
+    if (g_gh.imageSize & 0xFFF)
+        LogMsg("Config: [GameHook] ImageSize=0x%llX is not page-aligned, so it means SizeOfImage within +-64 KiB of it%s",
+               (unsigned long long)g_gh.imageSize,
+               g_gh.imageSize == 0xB06C200 ? " (0xB06C200 is the old shipped default, jaxe's IMAGE_MAX; set ImageSize=0 in DualSenseBridge.ini)" : "");
 }
 
 static void LoadBridgeConfig() {
@@ -861,10 +867,14 @@ static ModuleList g_mods; // GameHookThread / HapticsThread, one at a time (g_mo
 static SRWLOCK    g_modsLock = SRWLOCK_INIT;
 static wchar_t    g_jaxeRoots[2][MAX_PATH];
 static int        g_jaxeRootCount = 0;
+static wchar_t    g_jaxeCache[MAX_PATH] = L""; // %LOCALAPPDATA%\jaxe\cache\images: jaxe's mapped title images
 
 // jaxe's folder: the directory of the host exe, and its bin\ subtree.
 static void InitJaxeRoots() {
     if (g_jaxeRootCount) return;
+    wchar_t lad[MAX_PATH] = L"";
+    DWORD ln = GetEnvironmentVariableW(L"LOCALAPPDATA", lad, MAX_PATH);
+    if (ln && ln < MAX_PATH - 32) swprintf(g_jaxeCache, MAX_PATH, L"%ls\\jaxe\\cache\\images", lad);
     wchar_t exe[MAX_PATH] = L"";
     DWORD len = GetModuleFileNameW(nullptr, exe, MAX_PATH);
     if (!len || len >= MAX_PATH) return;
@@ -912,6 +922,7 @@ static bool SnapshotModules(ModuleList* L) {
         m.size = me.modBaseSize;
         m.system = PathUnderDir(L->path[i], winDir);
         for (int r = 0; r < g_jaxeRootCount; ++r) if (PathUnderDir(L->path[i], g_jaxeRoots[r])) m.underJaxe = true;
+        m.jaxeCache = g_jaxeCache[0] && PathUnderDir(L->path[i], g_jaxeCache);
         PeView v;
         if (HeaderReadable(uintptr_t(me.modBaseAddr)) && ParsePe64(me.modBaseAddr, 0x1000, &v)) {
             m.x64 = true; m.size = v.sizeOfImage; m.exe = !v.dll; m.hasExec = PeHasExecSection(v);
@@ -1030,12 +1041,13 @@ struct TitleSearch {
 static int FindTitleImage(uintptr_t* base, PeView* pe, wchar_t* path = nullptr, int* how = nullptr, const TitleSearch* tsIn = nullptr) {
     TitleSearch ts; if (tsIn) ts = *tsIn;
     TitleRules r;
-    r.want = g_gh.module; r.imageSize = g_gh.imageSize; r.selfName = SelfModuleName(); r.excludeList = g_gh.fallbackExclude;
+    r.want = g_gh.module; r.buildHash = g_gh.buildHash; r.imageSize = g_gh.imageSize; r.selfName = SelfModuleName(); r.excludeList = g_gh.fallbackExclude;
     r.allowFallback = ts.allowFallback;
     if (ts.hintsNeeded) { r.applyRva = g_gh.sig[0] ? 0 : g_gh.applyRva; r.slotRva = g_gh.slotRva; }
     static uint64_t prev[512]; static int prevN = 0; static bool listed = false;
     uint64_t bases[512]; int nBases = 0;
-    int sel = -1, h = 0, rejected = 0;
+    int sel = -1;
+    TitlePick pk;
     uintptr_t b = 0;
     wchar_t p[MAX_PATH] = L"";
     AcquireSRWLockExclusive(&g_modsLock);
@@ -1054,27 +1066,35 @@ static int FindTitleImage(uintptr_t* base, PeView* pe, wchar_t* path = nullptr, 
         if (ts.diag) {
             TitleRules full = r; full.allowFallback = true; // the reason a big module is not a candidate
             for (int i = 0; i < g_mods.n; ++i) {
-                int why = FallbackReject(g_mods.e[i], full);
-                if (why != REJ_NONE && why != REJ_TOO_SMALL && why != REJ_NOT_X64 && !EqualNoCase(g_mods.name[i], g_gh.module) && FirstTime(uintptr_t(g_mods.e[i].base)))
+                const ModuleEntry& me = g_mods.e[i];
+                if (TitleNameMatches(me, r)) {
+                    int why = NamedReject(me, r);
+                    if (why != REJ_NONE && FirstTime(uintptr_t(me.base) ^ 0x11))
+                        LogMsg("GameHook: skipping %ls at 0x%llX SizeOfImage 0x%llX as a named title (Module/BuildHash match): %s", g_mods.name[i],
+                               (unsigned long long)me.base, (unsigned long long)me.size, TitleRejectText(why));
+                    continue;
+                }
+                int why = FallbackReject(me, full);
+                if (why != REJ_NONE && why != REJ_TOO_SMALL && why != REJ_NOT_X64 && FirstTime(uintptr_t(me.base)))
                     LogMsg("GameHook: skipping %ls at 0x%llX SizeOfImage 0x%llX as a fallback title: %s", g_mods.name[i],
-                           (unsigned long long)g_mods.e[i].base, (unsigned long long)g_mods.e[i].size, TitleRejectText(why));
+                           (unsigned long long)me.base, (unsigned long long)me.size, TitleRejectText(why));
             }
         }
-        sel = SelectTitleModule(g_mods.e, g_mods.n, r, &h, &rejected);
+        sel = SelectTitleModule(g_mods.e, g_mods.n, r, &pk);
         if (sel >= 0) { b = uintptr_t(g_mods.e[sel].base); wcsncpy_s(p, g_mods.path[sel], _TRUNCATE); }
+        static bool choiceLogged = false;
+        if (sel >= 0 && pk.how == TITLE_BY_NAME && pk.nameMatches > 1 && !pk.byHash && !choiceLogged) {
+            choiceLogged = true;
+            LogMsg("GameHook: %d modules match Module=%ls and fit the hints, none contains BuildHash %ls; picked %ls (earlier pattern, then largest)",
+                   pk.nameMatches, g_gh.module, g_gh.buildHash, g_mods.name[sel]);
+        }
         for (int i = 0; i < g_mods.n; ++i) bases[nBases++] = g_mods.e[i].base;
     }
     ReleaseSRWLockExclusive(&g_modsLock);
-    static bool rejLogged = false;
-    if (rejected && !rejLogged) {
-        LogMsg("GameHook: %d module(s) named %ls skipped (not x64, no code section, or SizeOfImage refused by ImageSize=0x%llX)",
-               rejected, g_gh.module, (unsigned long long)g_gh.imageSize);
-        rejLogged = true;
-    }
     if (sel >= 0 && HeaderReadable(b) && ParsePe64(reinterpret_cast<const BYTE*>(b), 0x1000, pe)) {
         *base = b;
         if (path) wcsncpy_s(path, MAX_PATH, p, _TRUNCATE);
-        if (how) *how = h;
+        if (how) *how = pk.how | (pk.byHash ? 0x10 : 0);
         return 1;
     }
     if (!ts.allowFallback) return 0;
@@ -1153,7 +1173,8 @@ static int InstallTitleHook(bool allowFallback, uint64_t slotElapsedMs) {
     if (foundLogged != base) {
         foundLogged = base;
         LogMsg("GameHook: title module found (%s): %ls at 0x%llX SizeOfImage 0x%X, %d sections",
-               how == TITLE_BY_NAME ? "Module name" : (how == TITLE_BY_SIZE ? "fallback: best acceptable module" : "memory scan"),
+               (how & 0xF) == TITLE_BY_NAME ? ((how & 0x10) ? "Module/BuildHash name, BuildHash matched" : "Module name")
+                   : ((how & 0xF) == TITLE_BY_SIZE ? ((how & 0x10) ? "fallback: best acceptable module, BuildHash matched" : "fallback: best acceptable module") : "memory scan"),
                path[0] ? path : L"(not a loader module)", (unsigned long long)base, pe.sizeOfImage, pe.nsec);
     }
 
@@ -1284,8 +1305,8 @@ static DWORD WINAPI GameHookThread(LPVOID) {
     bool coexLogged = false, done = !(g_gh.titleHook && g_gh.Wanted()), lostLogged = false;
     uint64_t nextStatus = start + 30000, slotSince = 0;
     if (!done)
-        LogMsg("GameHook: looking for the title module (Module=%ls, ImageSize=%s0x%llX, fallback after %d s, timeout %d s)", g_gh.module,
-               g_gh.imageSize == 0 ? "any " : ((g_gh.imageSize & 0xFFF) ? "<= " : "== "),
+        LogMsg("GameHook: looking for the title module (Module=%ls, BuildHash=%ls, ImageSize=%s0x%llX, fallback after %d s, timeout %d s)", g_gh.module, g_gh.buildHash,
+               g_gh.imageSize == 0 ? "any " : ((g_gh.imageSize & 0xFFF) ? "~" : "== "),
                (unsigned long long)g_gh.imageSize, g_gh.preferNameSec, g_gh.scanTimeout);
     while (g_running.load()) {
         uint64_t now = NowMs();
