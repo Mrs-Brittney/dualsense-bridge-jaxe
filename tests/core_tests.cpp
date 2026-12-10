@@ -7,6 +7,10 @@
 #include <initializer_list>
 #include <vector>
 
+static int g_logLines = 0;
+static void LogMsg(const char* fmt, ...) { (void)fmt; ++g_logLines; }
+static bool LogEventAllowed() { return true; }
+
 #include "../DualSenseCore.h"
 
 // --- golden reference: the 2aa0e73 functions, with a capturing WriteFile ---
@@ -20,11 +24,22 @@ static std::vector<BYTE> g_lastWrite;
 static int WriteFile(HANDLE, const BYTE* b, DWORD n, DWORD* w, void*) { g_lastWrite.assign(b, b + n); *w = n; return 1; }
 #include "golden_2aa0e73.inc"
 }
+// --- golden reference for the tuned profile: the reviewed c4 code ---
+namespace goldenc4 {
+static HANDLE g_hDevice = (HANDLE)1;
+static bool g_isBluetooth = false;
+static std::vector<BYTE> g_lastWrite;
+static int WriteFile(HANDLE, const BYTE* b, DWORD n, DWORD* w, void*) { g_lastWrite.assign(b, b + n); *w = n; return 1; }
+#include "golden_c4.inc"
+}
 
 static int g_fails = 0, g_checks = 0;
 #define CHECK(c, ...) do { ++g_checks; if (!(c)) { ++g_fails; printf("FAIL %s:%d: ", __FILE__, __LINE__); printf(__VA_ARGS__); printf("\n"); } } while (0)
 
 static std::vector<BYTE> Bytes(const BYTE* p, uint32_t n) { return std::vector<BYTE>(p, p + n); }
+
+static uint32_t g_rng = 0x12345678u;
+static uint32_t Rand() { g_rng ^= g_rng << 13; g_rng ^= g_rng >> 17; g_rng ^= g_rng << 5; return g_rng; }
 
 // 1) Legacy USB report: every (L, R) pair, reset on and off, byte-identical to 2aa0e73.
 static void TestLegacyUsbIdentical() {
@@ -316,6 +331,105 @@ static void TestGameEffects() {
     img[0x84] = 0x4C; CHECK(!ParsePe64(img.data(), img.size(), &pe), "non-x64 rejected");
 }
 
+// --- Tuned profile (fallback layer) ---
+// The reviewed c4 code's legacy sender is the 2aa0e73 one (USB), so both
+// goldens agree on the default path.
+static void TestGoldensAgree() {
+    int mism = 0;
+    for (int l = 0; l < 256; ++l) for (int r = 0; r < 256; ++r) {
+        golden::g_isBluetooth = goldenc4::g_isBluetooth = false;
+        golden::SendDualSenseOutputLocked(BYTE(l), BYTE(r), l == 0 && r == 0);
+        goldenc4::SendDualSenseOutputLocked(BYTE(l), BYTE(r), l == 0 && r == 0);
+        if (golden::g_lastWrite != goldenc4::g_lastWrite) ++mism;
+    }
+    CHECK(mism == 0, "c4 legacy sender differs from 2aa0e73 in %d reports", mism);
+}
+
+// Tuned reports with Lightbar=off and with the game's effects on top.
+static void TestTunedOverlay() {
+    OutputOptions off; off.lightbarOff = true;
+    TunedOut o; o.lMot = 120; o.rMot = 90; o.lightReset = false; LegacyTriggerFx(120, 90, o.rt, o.lt);
+    BYTE x[DS_MAX_REPORT_LEN], y[DS_MAX_REPORT_LEN];
+    BuildTunedReport(x, false, o); BuildTunedReport(y, false, o, 0, &off);
+    CHECK(x[45] != 0 && y[45] == 0 && y[46] == 0 && y[47] == 0 && memcmp(x, y, 45) == 0, "tuned Lightbar=off");
+    OutputOptions g; g.game.active = true; g.game.ltSet = true; EncodeWeapon(g.game.lt, 3, 6, 5);
+    BuildTunedReport(y, false, o, 0, &g);
+    CHECK(memcmp(y + 22, g.game.lt, 11) == 0 && memcmp(y + 11, x + 11, 11) == 0 && memcmp(y + 33, x + 33, 15) == 0,
+          "game L2 replaces tuned L2; tuned R2 (fallback) stays");
+}
+
+// 2) Tuned USB report builder: identical to the reviewed c4 code for random outputs.
+static void TestTunedReportUsbIdentical() {
+    int mism = 0;
+    const BYTE modes[] = { 0x01, 0x02, 0x05, 0x06 };
+    for (int i = 0; i < 200000; ++i) {
+        TunedOut o; goldenc4::TunedOut g;
+        o.lMot = g.lMot = BYTE(Rand()); o.rMot = g.rMot = BYTE(Rand());
+        o.lightReset = g.lightReset = (Rand() & 1) != 0;
+        BYTE m1 = modes[Rand() & 3], m2 = modes[Rand() & 3];
+        BYTE a = BYTE(Rand()), b = BYTE(Rand()), c = BYTE(Rand()), d = BYTE(Rand()), e = BYTE(Rand()), f = BYTE(Rand());
+        o.rt = Fx(m1, a, b, c); g.rt = goldenc4::Fx(m1, a, b, c);
+        o.lt = Fx(m2, d, e, f); g.lt = goldenc4::Fx(m2, d, e, f);
+        goldenc4::g_isBluetooth = false;
+        goldenc4::SendTunedOutputLocked(g);
+        BYTE rep[DS_MAX_REPORT_LEN];
+        uint32_t n = BuildTunedReport(rep, false, o);
+        if (Bytes(rep, n) != goldenc4::g_lastWrite) ++mism;
+    }
+    CHECK(mism == 0, "tuned USB report: %d of 200000 differ", mism);
+    printf("tuned USB report: 200000 random outputs compared, %d differ\n", mism);
+}
+
+// 3) Tuned engine: same outputs as the reviewed c4 code for long random input sequences.
+static bool SameOut(const TunedOut& a, const goldenc4::TunedOut& b) {
+    return !a.rt.raw && !a.lt.raw && a.lMot == b.lMot && a.rMot == b.rMot && a.lightReset == b.lightReset &&
+           a.rt.mode == b.rt.mode && a.rt.p0 == b.rt.p0 && a.rt.p1 == b.rt.p1 && a.rt.p2 == b.rt.p2 &&
+           a.lt.mode == b.lt.mode && a.lt.p0 == b.lt.p0 && a.lt.p1 == b.lt.p1 && a.lt.p2 == b.lt.p2;
+}
+static void TestTunedEngineIdentical() {
+    int mism = 0; long steps = 0;
+    for (int run = 0; run < 40; ++run) {
+        static TunedEngine e; static goldenc4::TunedEngine g;
+        e = TunedEngine(); g = goldenc4::TunedEngine();
+        uint64_t t = 10000, tick = t; uint32_t dur = 0;
+        BYTE l = 0, r = 0, l2 = 0, r2 = 0;
+        for (int i = 0; i < 20000; ++i, t += 2, ++steps) {
+            uint32_t k = Rand() % 1000;
+            if (k < 30) { l = BYTE(Rand()); tick = t; dur = (Rand() & 1) ? 0 : Rand() % 800; }
+            else if (k < 60) { r = BYTE(Rand()); tick = t; }
+            else if (k < 70) { l = r = 0; tick = t; }
+            else if (k < 85) l2 = BYTE(Rand());
+            else if (k < 100) r2 = BYTE(Rand());
+            else if (k < 140 && (run & 1)) { r = (r >= 120) ? 0 : 200; tick = t; } // pulse trains
+            TunedOut a = e.Step(t, l, r, l2, r2, tick, dur);
+            goldenc4::TunedOut b = g.Step(t, l, r, l2, r2, tick, dur);
+            if (!SameOut(a, b)) ++mism;
+        }
+    }
+    CHECK(mism == 0, "tuned engine: %d of %ld steps differ", mism, steps);
+    printf("tuned engine: %ld random steps compared, %d differ\n", steps, mism);
+}
+
+// SonyModes wiring: off = byte-identical (engine test above); on = encoded blocks.
+static void TestSonyModesWiring() {
+    TunedConfig saved = g_tc; g_tc.sonyModes = 1;
+    static TunedEngine e; e = TunedEngine();
+    uint64_t t = 10000; TunedOut o; bool gun = false;
+    for (int ms = 0; ms < 1000; ms += 2) {
+        BYTE r = (ms % 100) < 30 ? 200 : 0;
+        o = e.Step(t + ms, 0, r, 0, 0, t + ms, 0);
+        if (e.gunActive && o.rt.raw && o.rt.b[0] == 0x26 && o.rt.b[9] >= 8) gun = true;
+    }
+    CHECK(gun, "gunfire uses 0x26 vibration block");
+    e = TunedEngine();
+    o = e.Step(t, 0, 0, 100, 0, t, 0);
+    CHECK(o.lt.raw && o.lt.b[0] == 0x21 && o.lt.b[1] == 0xFC && o.lt.b[2] == 0x03, "aim uses 0x21 from zone 2");
+    BYTE rep[DS_MAX_REPORT_LEN];
+    BuildTunedReport(rep, false, o);
+    CHECK(memcmp(rep + 1 + 21, o.lt.b, 11) == 0, "raw block lands at L2 offset");
+    g_tc = saved;
+}
+
 int main() {
     TestLegacyUsbIdentical();
     TestBluetoothFraming();
@@ -323,6 +437,11 @@ int main() {
     TestRateGate();
     TestEncoder();
     TestGameEffects();
+    TestTunedReportUsbIdentical();
+    TestTunedEngineIdentical();
+    TestSonyModesWiring();
+    TestTunedOverlay();
+    TestGoldensAgree();
     if (g_fails) { printf("FAILED: %d checks, %d failed\n", g_checks, g_fails); return 1; }
     printf("ALL PASS: %d checks, 0 failed\n", g_checks);
     return 0;

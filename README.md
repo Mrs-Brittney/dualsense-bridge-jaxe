@@ -45,6 +45,30 @@ Put `DualSenseBridge.ini` next to `DualSenseBridge.asi` (the path comes from the
 | `[Lightbar] Mode` | `legacy` | `off` keeps the lightbar dark (RGB 0,0,0; player LED unchanged). Changes only the three RGB bytes. |
 | `[Debug] StateLog` | `0` | `1` writes a throttled one-line state dump (`state t=... L= R= L2= R2= rt= lt= rgb= ok= fail=`, taken from the last report actually written) `StateLogHz` (1-10, default 4) times per second, capped at `StateLogMaxLines` (default 20000) per session. |
 
+## Profiles (`[General] profile`)
+
+An optional `DualSenseBridge.ini` placed **next to `DualSenseBridge.asi`** (the bridge finds it from the `.asi`'s own path, not the working directory) selects the profile. A commented sample ships in this repo.
+
+```ini
+[General]
+; legacy (default) or tuned. Keep comments on their own line.
+profile=legacy
+```
+
+- With `[GameHook]` on, the game's own trigger blocks and colour replace the profile's per trigger / for the lightbar wherever the game sent them; the profile below is the fallback layer for everything else.
+- **legacy** (default; also used when the ini is missing or `profile` is invalid): the original mapping, byte-for-byte the same output reports and write cadence.
+- **tuned**: built on the legacy mapping, with these additions (all values are `[Tuned]` ini keys; defaults in code):
+  - **Impacts** (fast rise of `max(L,R)` by `ImpactRiseMin` within `ImpactRiseWindowMs`), scaled by peak and auto-released after `ImpactReleaseMs` (150-400 ms):
+    peak < 150 = light R2 tap (`0x06`, `ImpactLightForce`); 150-219 = R2 burst (`0x02`, `ImpactMediumForce`); 220+ = heavy R2 burst (`ImpactHeavyForce`) plus a short L2 jolt (`0x01`, `ImpactJoltForce` for `ImpactJoltMs`).
+  - **Automatic fire**: `GunMinPulses` rising edges on the high-frequency (R) motor spaced `GunMinIntervalMs`-`GunMaxIntervalMs` apart switch R2 to a low-strength vibration (`0x06`, `GunAmplitude`) whose frequency follows the measured fire rate (`GunFreqMultiplier`, clamped to `GunFreqMin`-`GunFreqMax` Hz). Released 150-300 ms after the last shot.
+  - **Aim resistance**: on foot, while L2 is held (`AimEngageDepth`), light rigid L2 resistance from ~30% travel (`AimStart`, `AimForce`). Disabled while a driving pattern is detected (sustained low-frequency rumble, or R2 throttle with engine rumble; `Drive*`/`Throttle*` keys).
+  - **Burnouts**: sustained `L >= 145` (`BurnoutLowFreqMin`, `BurnoutSustainMs`) uses exactly the legacy mapping.
+  - Anything not recognised falls back to the legacy mapping.
+  - `SonyModes=1` (default `0`) expresses the tuned effects with the zone trigger modes from our own encoder (`DualSenseCore.h`): gunfire and light impacts as `0x26` vibration, medium/heavy impacts as `0x25` weapon (zones 2-6), the L2 jolt and aim as `0x21` feedback; forces map to levels 1-8 (215 -> 7). The encoder covers all six modes (feedback, weapon, vibration, multi-position feedback, slope, multi-position vibration), range-checks every argument and refuses (keeps the previous effect) rather than clamping.
+  - HID output limited to ~60 Hz with de-duplication (`WriteIntervalMs`); every force is capped at 215; rumble-driven resistance is released if the game sends no rumble update for `SustainReleaseMs` (burnouts exempt); SDL rumble `duration_ms` is honoured (`HonorDuration`).
+
+The `Tuned:` lines in the log show the values that were loaded.
+
 ## The game's own effects (`[GameHook]`, off by default)
 
 With `[GameHook] Triggers=1` and/or `Lightbar=1` the bridge uses the effects the game itself asks for instead of guessing from rumble. Two routes, both feeding the same writer and our own encoder:
@@ -75,7 +99,7 @@ Signature for a new exe build: dump the title module (e.g. with x64dbg's *Scylla
 
 ## Trigger encoder
 
-`DualSenseCore.h` has our own encoder for the six zone-based adaptive-trigger modes, written from the public DualSense output-report layout: feedback, weapon, vibration, multi-position feedback, slope feedback and multi-position vibration (`0x21` feedback, `0x25` weapon, `0x26` vibration; `0x05` off). Each encoder range-checks its arguments and refuses (returns false and keeps the previous effect) rather than clamping. Hand-computed test vectors are in `tests/core_tests.cpp`. The legacy mapping does not use it; the game-effect hook and the tuned profile do.
+`DualSenseCore.h` has our own encoder for the six zone-based adaptive-trigger modes, written from the public DualSense output-report layout: feedback, weapon, vibration, multi-position feedback, slope feedback and multi-position vibration (`0x21` feedback, `0x25` weapon, `0x26` vibration; `0x05` off). Each encoder range-checks its arguments and refuses (returns false and keeps the previous effect) rather than clamping. Hand-computed test vectors are in `tests/core_tests.cpp`. The legacy mapping does not use it; the game-effect hook and the tuned profile (`SonyModes=1`) do.
 
 ## Logs
 

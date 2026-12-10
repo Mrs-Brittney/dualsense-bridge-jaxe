@@ -38,6 +38,11 @@ static XINPUT_STATE g_dsState{};
 static HMODULE g_hModule = nullptr;        // this .asi, set in DllMain
 static HANDLE  g_hReaderThread = nullptr;  // HidPollThread, for cancelling its blocking ReadFile
 static std::atomic<uint32_t> g_openCount{ 0 }; // incremented on every device open
+static std::atomic<uint64_t> g_lastRumbleTick{ 0 };     // NowMs() of the last rumble call (tuned)
+static std::atomic<uint32_t> g_lastRumbleDuration{ 0 }; // SDL duration_ms of that call (0 = none)
+static std::atomic<uint8_t>  g_l2Depth{ 0 };            // latest L2 input value (0-255)
+static std::atomic<uint8_t>  g_r2Depth{ 0 };            // latest R2 input value (0-255)
+static std::atomic<bool>     g_profileTuned{ false };   // [General] profile=tuned; default legacy
 
 static LARGE_INTEGER g_qpf{};
 static uint64_t NowMs() {
@@ -247,9 +252,17 @@ static void LoadBridgeConfig() {
 }
 
 static void LoadConfig() {
+    g_profileTuned = false;
     g_iniFound = ResolveIniPath() && GetFileAttributesW(g_iniPath) != INVALID_FILE_ATTRIBUTES;
-    if (g_iniFound) LogMsg("Config: ini=%ls", g_iniPath);
-    else LogMsg("Config: no DualSenseBridge.ini next to the .asi; defaults");
+    if (g_iniFound) {
+        wchar_t profile[32] = L"";
+        GetPrivateProfileStringW(L"General", L"profile", L"legacy", profile, 32, g_iniPath);
+        if (_wcsicmp(profile, L"tuned") == 0) g_profileTuned = true;
+        else if (_wcsicmp(profile, L"legacy") != 0) LogMsg("Config: invalid profile value '%ls'; using legacy", profile);
+        LogMsg("Config: ini=%ls profile=%s", g_iniPath, g_profileTuned ? "tuned" : "legacy");
+    } else {
+        LogMsg("Config: no DualSenseBridge.ini next to the .asi; profile=legacy, defaults");
+    }
     LoadBridgeConfig();
 }
 
@@ -321,7 +334,11 @@ static void SendDualSenseOutputLocked(BYTE leftMotor, BYTE rightMotor, bool rese
 }
 
 // Fast, non-blocking hook entry: stores latest rumble values only
-static void QueueGameRumble16(uint16_t lowFreq, uint16_t highFreq) {
+static void QueueGameRumble16(uint16_t lowFreq, uint16_t highFreq, uint32_t durationMs = 0) {
+    if (g_profileTuned) {
+        g_lastRumbleDuration.store(durationMs, std::memory_order_relaxed);
+        g_lastRumbleTick.store(NowMs(), std::memory_order_relaxed);
+    }
     uint32_t packed = (uint32_t(lowFreq) << 16) | uint32_t(highFreq);
     g_pendingRumble.store(packed, std::memory_order_release);
     g_hasPendingRumble.store(true, std::memory_order_release);
@@ -395,6 +412,8 @@ static void ParseDualSenseReport(const BYTE* buf) {
 
     pad.bLeftTrigger  = p[4];
     pad.bRightTrigger = p[5];
+    g_l2Depth.store(p[4], std::memory_order_relaxed);
+    g_r2Depth.store(p[5], std::memory_order_relaxed);
 
     switch (p[7] & 0x0F) {
         case 0: pad.wButtons |= XINPUT_GAMEPAD_DPAD_UP; break;
@@ -445,13 +464,13 @@ static PFN_GetProcAddress     Orig_GetProcAddress     = nullptr;
 static bool Exclusive() { return g_ghLoaded.load(std::memory_order_acquire) && g_exclusiveOutput.load(std::memory_order_relaxed) != 0; }
 
 static bool WINAPI Hook_SDL_RumbleGamepad(void* gamepad, uint16_t low_frequency_rumble, uint16_t high_frequency_rumble, uint32_t duration_ms) {
-    QueueGameRumble16(low_frequency_rumble, high_frequency_rumble);
+    QueueGameRumble16(low_frequency_rumble, high_frequency_rumble, duration_ms);
     if (Exclusive()) return true;
     return Orig_SDL_RumbleGamepad ? Orig_SDL_RumbleGamepad(gamepad, low_frequency_rumble, high_frequency_rumble, duration_ms) : true;
 }
 
 static bool WINAPI Hook_SDL_RumbleJoystick(void* joystick, uint16_t low_frequency_rumble, uint16_t high_frequency_rumble, uint32_t duration_ms) {
-    QueueGameRumble16(low_frequency_rumble, high_frequency_rumble);
+    QueueGameRumble16(low_frequency_rumble, high_frequency_rumble, duration_ms);
     if (Exclusive()) return true;
     return Orig_SDL_RumbleJoystick ? Orig_SDL_RumbleJoystick(joystick, low_frequency_rumble, high_frequency_rumble, duration_ms) : true;
 }
@@ -1014,11 +1033,122 @@ static bool SyncGameOverlay() {
     return true;
 }
 
+static int ReadTunedInt(const wchar_t* key, int def, int lo, int hi) {
+    if (!g_iniFound) return def;
+    int v = int(GetPrivateProfileIntW(L"Tuned", key, def, g_iniPath));
+    return ClampInt(v, lo, hi);
+}
+
+static void LoadTunedConfig() {
+    TunedConfig d;
+    TunedConfig& c = g_tc;
+    c.writeIntervalMs    = ReadTunedInt(L"WriteIntervalMs",    d.writeIntervalMs,    8, 100);
+    c.sustainReleaseMs   = ReadTunedInt(L"SustainReleaseMs",   d.sustainReleaseMs,   0, 60000);
+    if (c.sustainReleaseMs > 0 && c.sustainReleaseMs < 500) c.sustainReleaseMs = 500;
+    c.honorDuration      = ReadTunedInt(L"HonorDuration",      d.honorDuration,      0, 1);
+    c.impactRiseMin      = ReadTunedInt(L"ImpactRiseMin",      d.impactRiseMin,      20, 255);
+    c.impactRiseWindowMs = ReadTunedInt(L"ImpactRiseWindowMs", d.impactRiseWindowMs, 10, 150);
+    c.impactReleaseMs    = ReadTunedInt(L"ImpactReleaseMs",    d.impactReleaseMs,    150, 400);
+    c.impactLightForce   = ReadTunedInt(L"ImpactLightForce",   d.impactLightForce,   0, MAX_TRIGGER_FORCE);
+    c.impactMediumForce  = ReadTunedInt(L"ImpactMediumForce",  d.impactMediumForce,  0, MAX_TRIGGER_FORCE);
+    c.impactHeavyForce   = ReadTunedInt(L"ImpactHeavyForce",   d.impactHeavyForce,   0, MAX_TRIGGER_FORCE);
+    c.impactJoltForce    = ReadTunedInt(L"ImpactJoltForce",    d.impactJoltForce,    0, MAX_TRIGGER_FORCE);
+    c.impactJoltMs       = ReadTunedInt(L"ImpactJoltMs",       d.impactJoltMs,       0, c.impactReleaseMs);
+    c.gunPulseOn         = ReadTunedInt(L"GunPulseOn",         d.gunPulseOn,         2, 255);
+    c.gunPulseOff        = ReadTunedInt(L"GunPulseOff",        d.gunPulseOff,        0, c.gunPulseOn - 1);
+    c.gunMinIntervalMs   = ReadTunedInt(L"GunMinIntervalMs",   d.gunMinIntervalMs,   20, 1000);
+    c.gunMaxIntervalMs   = ReadTunedInt(L"GunMaxIntervalMs",   d.gunMaxIntervalMs,   c.gunMinIntervalMs, 1000);
+    c.gunMinPulses       = ReadTunedInt(L"GunMinPulses",       d.gunMinPulses,       2, 8);
+    c.gunAmplitude       = ReadTunedInt(L"GunAmplitude",       d.gunAmplitude,       0, MAX_TRIGGER_FORCE);
+    c.gunFreqMultiplier  = ReadTunedInt(L"GunFreqMultiplier",  d.gunFreqMultiplier,  1, 10);
+    c.gunFreqMin         = ReadTunedInt(L"GunFreqMin",         d.gunFreqMin,         1, 255);
+    c.gunFreqMax         = ReadTunedInt(L"GunFreqMax",         d.gunFreqMax,         c.gunFreqMin, 255);
+    c.aimEnable          = ReadTunedInt(L"AimEnable",          d.aimEnable,          0, 1);
+    c.aimEngageDepth     = ReadTunedInt(L"AimEngageDepth",     d.aimEngageDepth,     1, 255);
+    c.aimStart           = ReadTunedInt(L"AimStart",           d.aimStart,           0, 238);
+    c.aimForce           = ReadTunedInt(L"AimForce",           d.aimForce,           0, MAX_TRIGGER_FORCE);
+    c.aimReleaseMs       = ReadTunedInt(L"AimReleaseMs",       d.aimReleaseMs,       0, 1000);
+    c.driveLowFreqMin    = ReadTunedInt(L"DriveLowFreqMin",    d.driveLowFreqMin,    1, 255);
+    c.driveSustainMs     = ReadTunedInt(L"DriveSustainMs",     d.driveSustainMs,     50, 10000);
+    c.driveHoldMs        = ReadTunedInt(L"DriveHoldMs",        d.driveHoldMs,        0, 30000);
+    c.throttleDepth      = ReadTunedInt(L"ThrottleDepth",      d.throttleDepth,      1, 255);
+    c.throttleLowFreqMin = ReadTunedInt(L"ThrottleLowFreqMin", d.throttleLowFreqMin, 0, 255);
+    c.throttleSustainMs  = ReadTunedInt(L"ThrottleSustainMs",  d.throttleSustainMs,  50, 10000);
+    c.burnoutLowFreqMin  = ReadTunedInt(L"BurnoutLowFreqMin",  d.burnoutLowFreqMin,  1, 255);
+    c.burnoutSustainMs   = ReadTunedInt(L"BurnoutSustainMs",   d.burnoutSustainMs,   0, 5000);
+    c.sonyModes          = ReadTunedInt(L"SonyModes",          d.sonyModes,          0, 1);
+    LogMsg("Tuned: write=%dms impact rise>=%d/%dms release=%dms forces L/M/H/jolt=%d/%d/%d/%d gun %d-%dms x%d amp=%d aim=%d start=%d force=%d",
+           c.writeIntervalMs, c.impactRiseMin, c.impactRiseWindowMs, c.impactReleaseMs,
+           c.impactLightForce, c.impactMediumForce, c.impactHeavyForce, c.impactJoltForce,
+           c.gunMinIntervalMs, c.gunMaxIntervalMs, c.gunMinPulses, c.gunAmplitude,
+           c.aimEnable, c.aimStart, c.aimForce);
+    if (c.sonyModes) LogMsg("Tuned: SonyModes=1 (tuned effects use the 0x21/0x25/0x26 zone encoder)");
+}
+
+static bool SendTunedOutputLocked(const TunedOut& o) {
+    if (g_hDevice == INVALID_HANDLE_VALUE) return false;
+
+    BYTE report[DS_MAX_REPORT_LEN];
+    DWORD reportLen = BuildTunedReport(report, g_isBluetooth, o, g_isBluetooth ? NextBtSeqLocked() : 0, &g_outOpt);
+    if (!WriteReportLocked(report, reportLen)) return false;
+    NoteSentLocked(report);
+    return true;
+}
+
+// Tuned writer: samples the latest rumble + trigger input every ~2 ms and writes
+// at most every writeIntervalMs, only when the output state (or the game's
+// effects on top of it) changed. g_ioLock is only taken for an actual write.
+// The game's own effects ([GameHook]) replace the rumble-derived trigger and
+// lightbar bytes where it sent any; the tuned output is the fallback layer.
+static void TunedWriterLoop() {
+    LoadTunedConfig();
+    static TunedEngine eng; // large-ish; keep off the thread stack
+    TunedOut last;
+    bool haveLast = false, gameDirty = false;
+    uint32_t lastOpen = 0;
+    uint64_t lastWrite = 0;
+
+    while (g_running.load()) {
+        bool updated = g_hasPendingRumble.exchange(false, std::memory_order_acq_rel);
+        uint32_t packed = g_pendingRumble.load(std::memory_order_acquire);
+        BYTE lMot = BYTE(uint16_t(packed >> 16) >> 8);
+        BYTE rMot = BYTE(uint16_t(packed & 0xFFFFu) >> 8);
+
+        if (updated && (lMot >= 150 || rMot >= 150)) {
+            int n = g_eventLogCount.fetch_add(1) + 1;
+            if ((n % 10) == 1 && LogEventAllowed()) {
+                LogMsg("SDL_RumbleGamepad heavy #%d: L=%u R=%u", n, lMot, rMot);
+            }
+        }
+
+        uint64_t now = NowMs();
+        TunedOut out = eng.Step(now, lMot, rMot,
+                                g_l2Depth.load(std::memory_order_relaxed),
+                                g_r2Depth.load(std::memory_order_relaxed),
+                                g_lastRumbleTick.load(std::memory_order_relaxed),
+                                g_lastRumbleDuration.load(std::memory_order_relaxed));
+        if (SyncGameOverlay()) gameDirty = true;
+
+        bool changed = !haveLast || gameDirty || !(out == last) || g_openCount.load(std::memory_order_relaxed) != lastOpen;
+        if (changed && now - lastWrite >= uint64_t(g_tc.writeIntervalMs)) {
+            AcquireSRWLockExclusive(&g_ioLock);
+            uint32_t openNow = g_openCount.load(std::memory_order_relaxed);
+            bool sent = SendTunedOutputLocked(out);
+            ReleaseSRWLockExclusive(&g_ioLock);
+            lastWrite = now; // also throttles retries while disconnected
+            if (sent) { last = out; haveLast = true; lastOpen = openNow; gameDirty = false; }
+        }
+        if (g_cfg.stateLog) MaybeLogState(now, "tuned");
+        Sleep(2);
+    }
+}
+
 // Dedicated output/rumble writer thread so game/input threads never block on HID writes or file I/O
 static DWORD WINAPI RumbleWriterThread(LPVOID) {
     LoadConfig();
     if (g_cfg.consoleReset) InstallConsoleResetHandler();
     if (HANDLE t = CreateThread(nullptr, 0, GameHookThread, nullptr, 0, nullptr)) CloseHandle(t);
+    if (g_profileTuned) TunedWriterLoop(); // returns at shutdown; the legacy loop below then exits immediately
     uint32_t lastPacked = 0xFFFFFFFFu;
     uint32_t lastOpen = g_openCount.load(std::memory_order_relaxed);
     BYTE lastL = 0, lastR = 0;
