@@ -9,6 +9,8 @@
 #include <cstdint>
 #include <cstddef>
 #include <cstring>
+#include <cstdio>
+#include <cwchar>
 #include <cmath>
 #include <atomic>
 
@@ -1330,4 +1332,165 @@ static inline int ImageIdentity(ImageReadFn rd, void* ctx, uint32_t sizeOfImage,
         }
     }
     return 0;
+}
+
+// --- Turning Jaxe's own DualSense handling off ([General] DisableJaxeNative) ---
+// Jaxe 2026.12.10.1+ reads the DualSense itself and, by default, hooks the title's
+// pad-apply slot, the R2 notch and the rumble curve (JAXE_DS_TRIGGERS), streams
+// audio haptics (JAXE_DS_HAPTICS) and, through its launcher, points JAXE_SDL_PATH
+// at an empty folder so SDL3 is not the pad source. Those switches are environment
+// variables read lazily after the mods are loaded, so the .asi can set them from
+// DllMain. Everything here is pure (no WinAPI): the .asi supplies the current values.
+
+// Value of `key` in `section` of INI text `text` (any line ending), `def` when the
+// section, key or a number is missing. Like GetPrivateProfileInt: leading digits are
+// the number, anything after them is ignored; `;` and `#` start comment lines.
+// Section and key names compare case-insensitively. The result is clamped to lo..hi.
+static inline int IniLookupInt(const char* text, size_t n, const char* section, const char* key, int def, int lo, int hi) {
+    if (!text || !section || !key) return def;
+    size_t i = 0;
+    if (n >= 3 && (BYTE)text[0] == 0xEF && (BYTE)text[1] == 0xBB && (BYTE)text[2] == 0xBF) i = 3; // UTF-8 BOM
+    auto low = [](char c) { return (c >= 'A' && c <= 'Z') ? char(c - 'A' + 'a') : c; };
+    auto blank = [](char c) { return c == ' ' || c == '\t'; };
+    bool inSection = false;
+    while (i < n) {
+        size_t s = i;
+        while (i < n && text[i] != '\n' && text[i] != '\r') ++i;
+        size_t e = i;
+        while (i < n && (text[i] == '\n' || text[i] == '\r')) ++i;
+        while (s < e && blank(text[s])) ++s;
+        while (e > s && blank(text[e - 1])) --e;
+        if (s >= e || text[s] == ';' || text[s] == '#') continue;
+        if (text[s] == '[') {
+            size_t close = s + 1;
+            while (close < e && text[close] != ']') ++close;
+            size_t len = close - (s + 1);
+            inSection = close < e && len == strlen(section);
+            for (size_t k = 0; inSection && k < len; ++k) if (low(text[s + 1 + k]) != low(section[k])) inSection = false;
+            continue;
+        }
+        if (!inSection) continue;
+        size_t eq = s;
+        while (eq < e && text[eq] != '=') ++eq;
+        if (eq >= e) continue;
+        size_t kend = eq;
+        while (kend > s && blank(text[kend - 1])) --kend;
+        size_t klen = kend - s;
+        if (klen != strlen(key)) continue;
+        bool same = true;
+        for (size_t k = 0; same && k < klen; ++k) if (low(text[s + k]) != low(key[k])) same = false;
+        if (!same) continue;
+        size_t v = eq + 1;
+        while (v < e && blank(text[v])) ++v;
+        bool neg = false;
+        if (v < e && (text[v] == '-' || text[v] == '+')) { neg = text[v] == '-'; ++v; }
+        if (v >= e || text[v] < '0' || text[v] > '9') return def;
+        long long val = 0;
+        while (v < e && text[v] >= '0' && text[v] <= '9') { val = val * 10 + (text[v] - '0'); if (val > 1000000) val = 1000000; ++v; }
+        if (neg) val = -val;
+        return val < lo ? lo : (val > hi ? hi : int(val));
+    }
+    return def;
+}
+
+// An INI file saved as UTF-16 LE (Notepad's "Unicode"): narrow it to ASCII in place so
+// IniLookupInt can read it. Returns the new length; text without a UTF-16 BOM is left
+// alone. Characters above 0x7F become '?', which never matches a section or key.
+static inline size_t IniNarrowUtf16(char* buf, size_t n) {
+    if (n < 2 || (BYTE)buf[0] != 0xFF || (BYTE)buf[1] != 0xFE) return n;
+    size_t out = 0;
+    for (size_t i = 2; i + 1 < n; i += 2) buf[out++] = (buf[i + 1] == 0 && (BYTE)buf[i] < 0x80) ? buf[i] : '?';
+    return out;
+}
+
+// Jaxe's switch parser: "0", "off", "false" or "no" (any case, trimmed) mean off.
+static inline bool JaxeSwitchIsOff(const wchar_t* v) {
+    if (!v) return false;
+    while (*v == L' ' || *v == L'\t' || *v == L'\r' || *v == L'\n') ++v;
+    size_t len = wcslen(v);
+    while (len && (v[len - 1] == L' ' || v[len - 1] == L'\t' || v[len - 1] == L'\r' || v[len - 1] == L'\n')) --len;
+    auto is = [&](const wchar_t* w) {
+        if (wcslen(w) != len) return false;
+        for (size_t k = 0; k < len; ++k) {
+            wchar_t a = v[k], b = w[k];
+            if (a >= L'A' && a <= L'Z') a = wchar_t(a - L'A' + L'a');
+            if (a != b) return false;
+        }
+        return true;
+    };
+    return is(L"0") || is(L"off") || is(L"false") || is(L"no");
+}
+
+// Is `path` the folder the 12.10.x launcher uses to keep SDL out (bin\no-sdl)? Only its
+// last component counts (case-insensitive, trailing slashes ignored); any other folder
+// is the user's own choice of where SDL3.dll lives and is left alone.
+static inline bool JaxeSdlPathIsLauncherStub(const wchar_t* path) {
+    if (!path) return false;
+    size_t len = wcslen(path);
+    while (len && (path[len - 1] == L'\\' || path[len - 1] == L'/' || path[len - 1] == L' ')) --len;
+    static const wchar_t kStub[] = L"no-sdl";
+    const size_t sl = sizeof(kStub) / sizeof(kStub[0]) - 1;
+    if (len < sl) return false;
+    if (len > sl && path[len - sl - 1] != L'\\' && path[len - sl - 1] != L'/') return false;
+    for (size_t k = 0; k < sl; ++k) {
+        wchar_t c = path[len - sl + k];
+        if (c >= L'A' && c <= L'Z') c = wchar_t(c - L'A' + L'a');
+        if (c != kStub[k]) return false;
+    }
+    return true;
+}
+
+enum JaxeEnvOp { JENV_KEEP = 0, JENV_SET_OFF = 1, JENV_CLEAR = 2 };
+struct JaxeNativePlan {
+    bool       enabled  = false;     // [General] DisableJaxeNative
+    JaxeEnvOp  triggers = JENV_KEEP; // JAXE_DS_TRIGGERS: JENV_SET_OFF writes "0"
+    JaxeEnvOp  haptics  = JENV_KEEP; // JAXE_DS_HAPTICS:  JENV_SET_OFF writes "0"
+    JaxeEnvOp  sdlPath  = JENV_KEEP; // JAXE_SDL_PATH:    JENV_CLEAR removes it
+};
+
+// Which environment changes DisableJaxeNative=1 makes, from the current values
+// (nullptr = not set). A switch that is already off stays untouched; JAXE_SDL_PATH is
+// cleared only when it names the launcher's no-sdl folder.
+static inline JaxeNativePlan PlanJaxeNativeEnv(bool enabled, const wchar_t* triggers, const wchar_t* haptics, const wchar_t* sdlPath) {
+    JaxeNativePlan p;
+    p.enabled = enabled;
+    if (!enabled) return p;
+    p.triggers = JaxeSwitchIsOff(triggers) ? JENV_KEEP : JENV_SET_OFF;
+    p.haptics  = JaxeSwitchIsOff(haptics)  ? JENV_KEEP : JENV_SET_OFF;
+    p.sdlPath  = JaxeSdlPathIsLauncherStub(sdlPath) ? JENV_CLEAR : JENV_KEEP;
+    return p;
+}
+
+// ASCII copy of a wide string for the log ('?' for anything else), always terminated.
+static inline void JaxeAscii(char* out, size_t cap, const wchar_t* w) {
+    size_t o = 0;
+    for (; w && *w && o + 1 < cap; ++w) out[o++] = (*w >= 0x20 && *w < 0x7F) ? char(*w) : '?';
+    if (cap) out[o < cap ? o : cap - 1] = 0;
+}
+
+// The one log line that says what DisableJaxeNative did. `prev*` are the values before
+// the change (nullptr = was not set); `failed` is a bit set of the steps whose
+// SetEnvironmentVariable call failed (1 triggers, 2 haptics, 4 sdl path).
+static inline void FormatJaxeNativeLine(char* out, size_t cap, const JaxeNativePlan& p, const wchar_t* prevTrig, const wchar_t* prevHap, const wchar_t* prevSdl, int failed) {
+    if (!cap) return;
+    if (!p.enabled) { snprintf(out, cap, "JaxeNative: DisableJaxeNative=0, Jaxe's environment left as it is"); return; }
+    char t[300], h[300], s[600];
+    JaxeAscii(t, sizeof(t), prevTrig);
+    JaxeAscii(h, sizeof(h), prevHap);
+    JaxeAscii(s, sizeof(s), prevSdl);
+    auto step = [&](char* dst, size_t dcap, const char* name, JaxeEnvOp op, const wchar_t* prev, const char* prevTxt, bool failedStep) {
+        if (failedStep) snprintf(dst, dcap, "%s could not be changed (Windows error)", name);
+        else if (op == JENV_SET_OFF) snprintf(dst, dcap, "%s=0 (was %s%s%s)", name, prev ? "'" : "", prev ? prevTxt : "unset", prev ? "'" : "");
+        else snprintf(dst, dcap, "%s=0 (already %s)", name, prevTxt);
+    };
+    char a[400], b[400], c[700];
+    step(a, sizeof(a), "JAXE_DS_TRIGGERS", p.triggers, prevTrig, t, (failed & 1) != 0);
+    step(b, sizeof(b), "JAXE_DS_HAPTICS", p.haptics, prevHap, h, (failed & 2) != 0);
+    if (failed & 4) snprintf(c, sizeof(c), "JAXE_SDL_PATH could not be cleared (was %s)", s);
+    else if (p.sdlPath == JENV_CLEAR) snprintf(c, sizeof(c), "JAXE_SDL_PATH cleared (was %s)", s);
+    else if (prevSdl && *prevSdl) snprintf(c, sizeof(c), "JAXE_SDL_PATH left at %s (not the launcher's no-sdl folder)", s);
+    else snprintf(c, sizeof(c), "JAXE_SDL_PATH not set");
+    const bool sdlOk = !(failed & 4) && (p.sdlPath == JENV_CLEAR || !(prevSdl && *prevSdl));
+    snprintf(out, cap, "JaxeNative: DisableJaxeNative=1 %s %s %s%s", a, b, c,
+             sdlOk ? "; SDL3 stays the pad source" : "; Jaxe takes SDL3 from JAXE_SDL_PATH");
 }
