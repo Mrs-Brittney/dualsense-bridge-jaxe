@@ -422,6 +422,21 @@ static DWORD WINAPI HidPollThread(LPVOID) {
     return 0;
 }
 
+// Synchronous trigger/rumble reset from DLL_PROCESS_DETACH. At process exit the
+// worker threads are already terminated, so the reset at the end of
+// RumbleWriterThread never runs and the last trigger effect could stay applied.
+// Loader-lock safe: no thread joins, and a try-lock instead of a blocking
+// acquire (a thread killed while holding g_ioLock would otherwise hang exit).
+// The handle is left open; the OS closes it at exit, and on FreeLibrary the
+// writer thread still does its own reset + close.
+static void ResetTriggersOnDetach() {
+    if (!TryAcquireSRWLockExclusive(&g_ioLock)) return;
+    if (g_hDevice != INVALID_HANDLE_VALUE) {
+        SendDualSenseOutputLocked(0, 0, true);
+    }
+    ReleaseSRWLockExclusive(&g_ioLock);
+}
+
 BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(hModule);
@@ -432,6 +447,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID) {
         CreateThread(nullptr, 0, RumbleWriterThread, nullptr, 0, nullptr);
     } else if (reason == DLL_PROCESS_DETACH) {
         g_running.store(false);
+        ResetTriggersOnDetach();
     }
     return TRUE;
 }
