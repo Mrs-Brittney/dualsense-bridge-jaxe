@@ -532,6 +532,58 @@ static void TestHaptics() {
     CHECK(h[1] == (a[1] & ~0x03) && h[3] == 0 && h[4] == 0 && memcmp(h + 5, a + 5, 43) == 0 && h[2] == a[2], "audioHaptics report bytes");
 }
 
+// Title-module selection: Module name first, then the largest big x64 module.
+static void TestTitleSelection() {
+    CHECK(ImageSizeAccepts(0, 0x1234) && ImageSizeAccepts(0xB06C000, 0xB06C000) && !ImageSizeAccepts(0xB06C000, 0xB06B000) &&
+          ImageSizeAccepts(0xB06C200, 0xB06C000) && ImageSizeAccepts(0xB06C200, 0x4000000) && !ImageSizeAccepts(0xB06C200, 0xB06D000),
+          "ImageSize: 0 = any, page-aligned = exact, otherwise upper bound");
+    CHECK(EqualNoCase(L"GAME_Scarlett_Master.EXE", L"game_scarlett_master.exe") && !EqualNoCase(L"game.exe", L"game.ex"),
+          "case-insensitive name match");
+    CHECK(EqualNoCase(PathFileName(L"D:\\jaxe\\data\\game_scarlett_master.exe"), L"game_scarlett_master.exe") &&
+          EqualNoCase(PathFileName(L"plain.dll"), L"plain.dll"), "file name from path");
+    CHECK(PathUnderDir(L"C:\\WINDOWS\\System32\\ntdll.dll", L"C:\\Windows") && PathUnderDir(L"c:/windows/x.dll", L"C:\\Windows\\") &&
+          !PathUnderDir(L"C:\\WindowsApps\\x.dll", L"C:\\Windows") && !PathUnderDir(L"D:\\jaxe\\x.dll", L"C:\\Windows"),
+          "system directory test");
+
+    ModuleEntry m[6];
+    m[0] = { L"jaxe.exe",                 0x7FF600000000ull, 0x09000000ull, true, false }; // big, but jaxe
+    m[1] = { L"ntdll.dll",                0x7FFA00000000ull, 0x0C000000ull, true, true  }; // big, but system
+    m[2] = { L"SDL3.dll",                 0x7FF900000000ull, 0x05000000ull, true, false };
+    m[3] = { L"DualSenseBridge.asi",      0x7FF800000000ull, 0x05000000ull, true, false };
+    m[4] = { L"Game_Scarlett_Master.exe", 0x140000000ull,    0x0B06C000ull, true, false };
+    m[5] = { L"bigother.dll",             0x180000000ull,    0x06000000ull, true, false };
+    int how = -1, rej = -1;
+    int i = SelectTitleModule(m, 6, L"game_scarlett_master.exe", 0, L"DualSenseBridge.asi", &how, &rej);
+    CHECK(i == 4 && how == TITLE_BY_NAME && rej == 0, "Module name wins (i=%d how=%d)", i, how);
+    i = SelectTitleModule(m, 6, L"game_scarlett_master.exe", 0xB06C200, L"DualSenseBridge.asi", &how, &rej);
+    CHECK(i == 4 && how == TITLE_BY_NAME, "jaxe's IMAGE_MAX as ImageSize is an upper bound and still matches");
+    i = SelectTitleModule(m, 6, L"game_scarlett_master.exe", 0xA000100, L"DualSenseBridge.asi", &how, &rej);
+    CHECK(i == 5 && how == TITLE_BY_SIZE && rej == 1, "name rejected by the ImageSize bound falls back (i=%d rej=%d)", i, rej);
+    i = SelectTitleModule(m, 6, L"other.exe", 0, L"DualSenseBridge.asi", &how, &rej);
+    CHECK(i == 4 && how == TITLE_BY_SIZE, "no name match: largest non-excluded x64 module >= 64 MiB (i=%d)", i);
+    m[4].x64 = false;
+    i = SelectTitleModule(m, 6, L"game_scarlett_master.exe", 0, L"DualSenseBridge.asi", &how, &rej);
+    CHECK(i == 5 && rej == 1, "non-x64 module never picked (i=%d)", i);
+    m[5].size = 0x3FFF000;
+    i = SelectTitleModule(m, 6, L"game_scarlett_master.exe", 0, L"DualSenseBridge.asi", &how, &rej);
+    CHECK(i == -1 && how == 0, "excluded / small modules only: none (i=%d)", i);
+    m[4].x64 = true; m[5].size = 0x06000000ull;
+    m[3].size = 0x0F000000ull;
+    i = SelectTitleModule(m, 6, L"", 0, L"dualsensebridge.ASI", &how, &rej);
+    CHECK(i == 4, "our own .asi is excluded case-insensitively (i=%d)", i);
+    i = SelectTitleModule(m, 6, L"jaxe.exe", 0, L"DualSenseBridge.asi", &how, &rej);
+    CHECK(i == 0 && how == TITLE_BY_NAME, "an explicit Module name may name an excluded module");
+
+    int out[8];
+    int k = LargestModules(m, 6, 16ull << 20, out, 3);
+    CHECK(k == 3 && out[0] == 3 && out[1] == 1 && out[2] == 4, "largest modules listed in order (%d %d %d)", out[0], out[1], out[2]);
+    k = LargestModules(m, 6, 16ull << 20, out, 8);
+    CHECK(k == 6 && m[out[5]].size <= m[out[4]].size, "all big modules listed when room");
+    CHECK(RvaHintsFit(0xB06C000, 0xC16250, 0x65F1CF0) && !RvaHintsFit(0x5000000, 0xC16250, 0x65F1CF0) &&
+          !RvaHintsFit(0x100000, 0xC16250, 0) && RvaHintsFit(0x65F1CF8, 0xC16250, 0x65F1CF0) && !RvaHintsFit(0x65F1CF4, 0xC16250, 0x65F1CF0),
+          "RVA hints must fit SizeOfImage");
+}
+
 int main() {
     TestLegacyUsbIdentical();
     TestBluetoothFraming();
@@ -546,6 +598,7 @@ int main() {
     TestGoldensAgree();
     TestNotch();
     TestHaptics();
+    TestTitleSelection();
     if (g_fails) { printf("FAILED: %d checks, %d failed\n", g_checks, g_fails); return 1; }
     printf("ALL PASS: %d checks, 0 failed\n", g_checks);
     return 0;

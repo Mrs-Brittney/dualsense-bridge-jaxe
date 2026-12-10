@@ -975,3 +975,105 @@ static inline bool ParsePe64(const BYTE* h, size_t avail, PeView* pe) {
     return pe->sizeOfImage != 0;
 }
 
+// --- Title module selection ([GameHook] Module / ImageSize) ---
+// jaxe maps the title with LoadLibraryExW, so it is an ordinary loader module.
+// The bridge lists the loaded modules and picks one with SelectTitleModule;
+// these helpers are pure so the selection rules have host tests.
+
+// [GameHook] ImageSize: 0 = no check; page-aligned = SizeOfImage must equal it;
+// anything else (e.g. jaxe's IMAGE_MAX 0xB06C200) = an upper bound.
+static inline bool ImageSizeAccepts(uint64_t cfg, uint64_t sizeOfImage) {
+    if (cfg == 0) return true;
+    if ((cfg & 0xFFFu) == 0) return sizeOfImage == cfg;
+    return sizeOfImage <= cfg;
+}
+
+static inline bool EqualNoCase(const wchar_t* a, const wchar_t* b) {
+    if (!a || !b) return false;
+    auto low = [](wchar_t c) { return (c >= L'A' && c <= L'Z') ? wchar_t(c - L'A' + L'a') : c; };
+    while (*a && *b && low(*a) == low(*b)) { ++a; ++b; }
+    return *a == 0 && *b == 0;
+}
+
+// File-name part of a path ("C:\x\y.dll" -> "y.dll").
+static inline const wchar_t* PathFileName(const wchar_t* p) {
+    if (!p) return L"";
+    const wchar_t* f = p;
+    for (const wchar_t* s = p; *s; ++s) if (*s == L'\\' || *s == L'/') f = s + 1;
+    return f;
+}
+
+// Is `path` inside directory `dir` (case-insensitive, e.g. C:\Windows)?
+static inline bool PathUnderDir(const wchar_t* path, const wchar_t* dir) {
+    if (!path || !dir || !*dir) return false;
+    auto low = [](wchar_t c) { return (c >= L'A' && c <= L'Z') ? wchar_t(c - L'A' + L'a') : (c == L'/' ? L'\\' : c); };
+    size_t i = 0;
+    for (; dir[i]; ++i) if (low(path[i]) != low(dir[i])) return false;
+    return dir[i - 1] == L'\\' || dir[i - 1] == L'/' || path[i] == L'\\' || path[i] == L'/';
+}
+
+struct ModuleEntry {
+    const wchar_t* name   = L"";  // file name
+    uint64_t       base   = 0;
+    uint64_t       size   = 0;    // SizeOfImage
+    bool           x64    = false; // PE32+ / AMD64 headers parsed
+    bool           system = false; // under the Windows directory
+};
+
+enum { TITLE_BY_NAME = 1, TITLE_BY_SIZE = 2 };
+static constexpr uint64_t kTitleMinSize = 64ull << 20;
+
+// Modules the size fallback never picks: jaxe itself, SDL3, our own .asi and
+// system DLLs. (An explicit Module= name may still name them.)
+static inline bool TitleFallbackExcluded(const ModuleEntry& m, const wchar_t* selfName) {
+    return m.system || EqualNoCase(m.name, L"jaxe.exe") || EqualNoCase(m.name, L"SDL3.dll") ||
+           (selfName && *selfName && EqualNoCase(m.name, selfName));
+}
+
+// Picks the title: the x64 module named `want` (case-insensitive file name)
+// whose size ImageSize accepts; otherwise the largest x64 module of at least
+// 64 MiB that is not excluded and that ImageSize accepts. Returns its index or
+// -1. *how = TITLE_BY_NAME / TITLE_BY_SIZE; *nameRejected counts modules that
+// had the wanted name but failed the x64 / ImageSize check.
+static inline int SelectTitleModule(const ModuleEntry* m, int n, const wchar_t* want, uint64_t imageSize,
+                                    const wchar_t* selfName, int* how, int* nameRejected) {
+    int rejected = 0, best = -1;
+    if (want && *want)
+        for (int i = 0; i < n; ++i) {
+            if (!EqualNoCase(m[i].name, want)) continue;
+            if (m[i].x64 && ImageSizeAccepts(imageSize, m[i].size)) {
+                if (how) *how = TITLE_BY_NAME;
+                if (nameRejected) *nameRejected = rejected;
+                return i;
+            }
+            ++rejected;
+        }
+    for (int i = 0; i < n; ++i) {
+        if (!m[i].x64 || m[i].size < kTitleMinSize || TitleFallbackExcluded(m[i], selfName)) continue;
+        if (!ImageSizeAccepts(imageSize, m[i].size)) continue;
+        if (best < 0 || m[i].size > m[best].size) best = i;
+    }
+    if (how) *how = best >= 0 ? TITLE_BY_SIZE : 0;
+    if (nameRejected) *nameRejected = rejected;
+    return best;
+}
+
+// Indices of up to `maxOut` modules larger than `minSize`, largest first (for
+// the "not found" status lines). Returns how many were written.
+static inline int LargestModules(const ModuleEntry* m, int n, uint64_t minSize, int* out, int maxOut) {
+    int k = 0;
+    for (int i = 0; i < n; ++i) {
+        if (m[i].size <= minSize) continue;
+        int pos = k < maxOut ? k++ : maxOut;
+        if (pos == maxOut) { if (m[i].size <= m[out[maxOut - 1]].size) continue; pos = maxOut - 1; }
+        while (pos > 0 && m[out[pos - 1]].size < m[i].size) { out[pos] = out[pos - 1]; --pos; }
+        out[pos] = i;
+    }
+    return k;
+}
+
+// Do the RVA hints fit inside an image of `sizeOfImage` bytes?
+static inline bool RvaHintsFit(uint64_t sizeOfImage, uint64_t applyRva, uint64_t slotRva) {
+    return applyRva < sizeOfImage && (slotRva == 0 || slotRva + 8 <= sizeOfImage);
+}
+
