@@ -46,6 +46,7 @@ Put `DualSenseBridge.ini` next to `DualSenseBridge.asi` (the path comes from the
 |---|---|---|
 | `[General] WriteRetry` | `1` | A failed HID write closes the handle (cancelling the reader's blocking read), waits 1 s, reopens and resends the current state. `0` = old behaviour (failures ignored until the reader notices). Never changes report bytes. |
 | `[General] ConsoleReset` | `1` | `SetConsoleCtrlHandler`: closing the jaxe console (or Ctrl+C/Ctrl+Break, logoff, shutdown) resets triggers and rumble. Returns FALSE so jaxe's own handling still runs. Never changes report bytes. |
+| `[General] DisableJaxeNative` | `1` | Switches off jaxe's own DualSense handling (jaxe 2026.12.10.1+; see "Disabling jaxe's native DualSense support" below). At load the `.asi` sets `JAXE_DS_TRIGGERS=0` and `JAXE_DS_HAPTICS=0` and clears `JAXE_SDL_PATH` when it names the launcher's `no-sdl` folder. Default `1` when the key or the file is missing, so a plain drop-in works; set `0` to leave jaxe's environment alone. |
 | `[Lightbar] Mode` | `legacy` | `off` keeps the lightbar dark (RGB 0,0,0; player LED unchanged). Changes only the three RGB bytes. |
 | `[Debug] Verbose` | `0` | `1` = detailed one-off lines: title candidates skipped, the RVA-hint note, the `Coexistence:` report, SDL first calls, heavy-rumble events, the haptics format and SDL hold-back notes, and the full `[GameHook]` config line. Warnings and errors are logged either way. |
 | `[Debug] StateLog` | `0` | `1` writes a throttled one-line state dump (`state t=... L= R= L2= R2= rt= lt= rgb= ok= fail=`, taken from the last report actually written) `StateLogHz` (1-10, default 4) times per second, capped at `StateLogMaxLines` (default 20000) per session. |
@@ -97,7 +98,26 @@ Game trigger blocks replace the rumble-derived ones per trigger once the game ha
 
 Signature for a new exe build: dump the title module (e.g. with x64dbg's *Scylla* or `procdump -ma` of `jaxe.exe`, then cut the image range from the `GameHook: title module found (...): <path> at 0x... SizeOfImage 0x...` log line), find the apply method (the old RVA in the 1.0.2.1 image is `0xC16250`), take 24-32 bytes from its start, wildcard (`??`) every RIP-relative displacement and immediate address, check it matches exactly once in the new image, and put it in `ApplySignature` (with `ApplySignatureOffset` if the pattern does not start at the function).
 
-**Coexistence with jaxe.** With SDL3.dll in jaxe's `bin` folder (the default), SDL owns the pad and sends rumble packets (`SDL_RumbleGamepad`, every change and again every second while rumbling); those set only the motor bits (plus SDL's "disable audio haptics" bit), not the trigger or lightbar bits, so our trigger and lightbar bytes stay in effect. jaxe's own HID writer (which is what `JAXE_DS_TRIGGERS=1` / `JAXE_DS_LIGHTBAR` feed) only runs when SDL3.dll is missing; then it writes rumble, triggers and lightbar on every change and our reports alternate with it, and our rumble hooks see no rumble. The bridge logs a `Coexistence:` line 15 s after start with what it found. `JAXE_DS_TRIGGERS=1` swaps the same vtable slot: leave it unset with `TitleHook=1` (or set `ChainJaxeHook=1` to call through jaxe's hook). `[General] ExclusiveOutput=1` makes the bridge the only writer by not forwarding SDL's rumble (and, with `Sdl=1`, effect/LED) calls.
+**Coexistence with jaxe.** With SDL3.dll loaded in jaxe, SDL owns the pad and sends rumble packets (`SDL_RumbleGamepad`, every change and again every second while rumbling); those set only the motor bits (plus SDL's "disable audio haptics" bit), not the trigger or lightbar bits, so our trigger and lightbar bytes stay in effect. jaxe's own HID writer (which is what `JAXE_DS_TRIGGERS=1` / `JAXE_DS_LIGHTBAR` feed) only runs when SDL3 is not the pad source; then it writes rumble, triggers and lightbar on every change and our reports alternate with it, and our rumble hooks see no rumble. jaxe 2026.12.10.1+ turns its native DualSense handling on by default and its launcher hides SDL3 when a DualSense is connected, so the bridge switches it off itself: see the next section. The bridge logs a `Coexistence:` line 15 s after start (`Verbose=1`) with what it found. `JAXE_DS_TRIGGERS=1` swaps the same vtable slot as the title hook, which then refuses it (or set `ChainJaxeHook=1` to call through jaxe's hook). `[General] ExclusiveOutput=1` makes the bridge the only writer by not forwarding SDL's rumble (and, with `Sdl=1`, effect/LED) calls.
+
+### Disabling jaxe's native DualSense support (`[General] DisableJaxeNative`, default `1`)
+
+jaxe 2026.12.10.1 added its own DualSense handling: it reads the pad over HID, redirects the title's pad-apply slot (the same slot the bridge's title hook uses), adds an R2 notch and a rumble curve, streams audio haptics, and its launcher sets `JAXE_SDL_PATH` to `bin\no-sdl` so SDL3 is not loaded. That duplicates what the bridge does and the two write to the pad in turns. All three are environment variables jaxe reads lazily, after it has loaded the mods (`apps/jaxe/src/main.rs`: `load_mods()`, then `run.rs`: `install_dualsense_triggers()`, and SDL starts with the title's input), so with `DisableJaxeNative=1` the `.asi` sets them from `DllMain`, before anything else it does:
+
+| Variable | Change | Effect in jaxe |
+|---|---|---|
+| `JAXE_DS_TRIGGERS` | set to `0` (unless already off) | no apply-slot hook, R2 notch, rumble curve or title lightbar |
+| `JAXE_DS_HAPTICS` | set to `0` (unless already off) | no audio-haptics stream to the pad |
+| `JAXE_SDL_PATH` | cleared when it names a folder called `no-sdl` (the launcher's) | jaxe loads `SDL3.dll` from its own `bin` folder and SDL is the pad source again. Any other folder is the user's choice and is left alone. |
+
+The previous values are kept in the log: `JaxeNative: DisableJaxeNative=1 JAXE_DS_TRIGGERS=0 (was '1') JAXE_DS_HAPTICS=0 (was unset) JAXE_SDL_PATH cleared (was C:\...\bin\no-sdl); SDL3 stays the pad source`. A switch that is already off is reported as `(already 0)`. Later, about 15-45 s in, `JaxeNative: SDL3.dll is loaded in jaxe; SDL is the pad source ...` confirms SDL3 is in use.
+
+Older jaxe builds (for example 2026.12.06.13) do not read these variables, so setting them is harmless, but they may have their own hook or no SDL3 at all. The bridge then warns instead of pretending it worked:
+
+- `GameHook: slot holds ... (code in jaxe.exe); not hooking. DisableJaxeNative=1 came too late: jaxe had already redirected the apply slot ...`: jaxe read its switches before the `.asi` loaded, or the build ignores them.
+- `JaxeNative: WARNING SDL3.dll exists (...) but jaxe did not load it ...` or `... no SDL3.dll next to jaxe ...`, logged once a pad is open and SDL3 is still missing after 45 s.
+
+The fallback for both is the launcher: **System > Advanced switches**, enter `JAXE_DS_TRIGGERS=0;JAXE_DS_HAPTICS=0` (the launcher then keeps SDL), and restart. As a last resort set `[GameHook] ChainJaxeHook=1` to call through jaxe's hook; jaxe then keeps writing its own reports beside ours. Set `DisableJaxeNative=0` to keep jaxe's native handling or to manage the switches yourself.
 
 | Key | Default | Effect |
 |---|---|---|
@@ -117,7 +137,7 @@ Signature for a new exe build: dump the title module (e.g. with x64dbg's *Scylla
 | `[GameHook] ListModules` | `0` | `1` = log every loaded module (name, path, base, SizeOfImage), new modules as they appear, and the list again every 30 s while searching and at the timeout. |
 | `[GameHook] ImageSize` | `0` | `0` = no SizeOfImage check. A page-aligned value must equal SizeOfImage. Any other value means SizeOfImage within ±64 KiB of it: the old shipped default `0xB06C200` (jaxe's `IMAGE_MAX`, a pointer-validation bound) therefore still accepts the real `0xB06D000`, and the log suggests `ImageSize=0`. |
 | `[GameHook] UseRvaHints`, `ApplyRva`, `SlotRva` | `1`, `0xC16250`, `0x65F1CF0` | Hints for GTA6 Xbox 1.0.2.1 (exe blake3 `b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93`); skipped when they do not fit the module's SizeOfImage. |
-| `[GameHook] ChainJaxeHook` | `0` | Accept and call through a slot `JAXE_DS_TRIGGERS=1` already redirected. |
+| `[GameHook] ChainJaxeHook` | `0` | Accept and call through a slot `JAXE_DS_TRIGGERS=1` already redirected. A last resort: jaxe keeps writing its own reports beside ours. Prefer `[General] DisableJaxeNative=1`. |
 | `[GameHook] ScanTimeoutSec` | `120` | Stop looking for the title module after this (the module list is logged then). |
 
 ## Audio haptics (`[Haptics]`, `Mode=synthetic` by default)

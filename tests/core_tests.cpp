@@ -836,6 +836,104 @@ static void TestFieldAuto() {
     CHECK(ApplyGameEffect(lv, e, GFX_LAYOUT_AUTO, true, true) == GFX_REFUSED, "level above 1 refused");
 }
 
+// 18) DisableJaxeNative: ini lookup, the pure env plan and the one log line.
+static int IniInt(const char* text, const char* sec, const char* key, int def = 1) { return IniLookupInt(text, strlen(text), sec, key, def, 0, 1); }
+static void TestJaxeNative() {
+    // INI lookup: default when the file, section, key or a number is missing.
+    CHECK(IniInt("", "General", "DisableJaxeNative") == 1, "empty ini: default 1");
+    CHECK(IniInt("", "General", "DisableJaxeNative", 0) == 0, "empty ini: caller's default");
+    CHECK(IniInt("[General]\nDisableJaxeNative=0\n", "General", "DisableJaxeNative") == 0, "explicit 0");
+    CHECK(IniInt("[General]\r\nDisableJaxeNative=0\r\n", "General", "DisableJaxeNative") == 0, "CRLF");
+    CHECK(IniInt("[General]\rDisableJaxeNative=0\r", "General", "DisableJaxeNative") == 0, "bare CR");
+    CHECK(IniInt("[General]\nDisableJaxeNative=1", "General", "DisableJaxeNative", 0) == 1, "no final newline");
+    CHECK(IniInt("[general]\n  disablejaxenative  =  0 \n", "General", "DisableJaxeNative") == 0, "case and spaces");
+    CHECK(IniInt("\xEF\xBB\xBF[General]\nDisableJaxeNative=0\n", "General", "DisableJaxeNative") == 0, "UTF-8 BOM");
+    CHECK(IniInt("[General]\n; DisableJaxeNative=0\n# DisableJaxeNative=0\n", "General", "DisableJaxeNative") == 1, "commented key is ignored");
+    CHECK(IniInt("[Debug]\nDisableJaxeNative=0\n[General]\nWriteRetry=1\n", "General", "DisableJaxeNative") == 1, "same key in another section is ignored");
+    CHECK(IniInt("[General]\nWriteRetry=1\n[Debug]\nDisableJaxeNative=0\n", "General", "DisableJaxeNative") == 1, "key after the section ended is ignored");
+    CHECK(IniInt("[Gen]\nDisableJaxeNative=0\n", "General", "DisableJaxeNative") == 1, "section name must match whole");
+    CHECK(IniInt("[General]\nDisableJaxeNativeX=0\n", "General", "DisableJaxeNative") == 1, "key must match whole");
+    CHECK(IniInt("[General]\nXDisableJaxeNative=0\n", "General", "DisableJaxeNative") == 1, "key prefix does not match");
+    CHECK(IniInt("[General]\nDisableJaxeNative=\n", "General", "DisableJaxeNative") == 1, "empty value: default");
+    CHECK(IniInt("[General]\nDisableJaxeNative=yes\n", "General", "DisableJaxeNative") == 1, "not a number: default");
+    CHECK(IniInt("[General]\nDisableJaxeNative=0 ; off\n", "General", "DisableJaxeNative") == 0, "digits then junk: like GetPrivateProfileInt");
+    CHECK(IniInt("[General]\nDisableJaxeNative=7\n", "General", "DisableJaxeNative") == 1, "clamped to hi");
+    CHECK(IniInt("[General]\nDisableJaxeNative=-3\n", "General", "DisableJaxeNative") == 0, "clamped to lo");
+    CHECK(IniInt("[General]\nDisableJaxeNative=0\nDisableJaxeNative=1\n", "General", "DisableJaxeNative") == 0, "first one wins");
+    CHECK(IniLookupInt(nullptr, 0, "General", "k", 5, 0, 9) == 5, "null text: default");
+    // The shipped ini says 1 and parses as 1.
+    {
+        const char* shipped = "; c\r\n[General]\r\nprofile=legacy\r\nDisableJaxeNative=1\r\n\r\n[Lightbar]\r\nMode=legacy\r\n";
+        CHECK(IniInt(shipped, "General", "DisableJaxeNative", 0) == 1, "shipped ini value");
+    }
+    // UTF-16 LE ini (Notepad "Unicode"): narrowed in place, then read.
+    {
+        const char* ascii = "[General]\r\nDisableJaxeNative=0\r\n";
+        std::vector<char> w; w.push_back(char(0xFF)); w.push_back(char(0xFE));
+        for (const char* c = ascii; *c; ++c) { w.push_back(*c); w.push_back(0); }
+        w.push_back(char(0xE9)); w.push_back(0x00); // a non-ASCII character is '?'
+        size_t n = IniNarrowUtf16(w.data(), w.size());
+        CHECK(n == strlen(ascii) + 1 && w[n - 1] == '?', "UTF-16 narrowed (%zu)", n);
+        CHECK(IniLookupInt(w.data(), n, "General", "DisableJaxeNative", 1, 0, 1) == 0, "UTF-16 ini read");
+        char plain[] = "[General]\n";
+        CHECK(IniNarrowUtf16(plain, strlen(plain)) == strlen(plain), "plain text is left alone");
+    }
+
+    // Jaxe's own parse of an off switch.
+    CHECK(JaxeSwitchIsOff(L"0") && JaxeSwitchIsOff(L" off ") && JaxeSwitchIsOff(L"FALSE") && JaxeSwitchIsOff(L"No") && JaxeSwitchIsOff(L"0\r"), "off spellings");
+    CHECK(!JaxeSwitchIsOff(nullptr) && !JaxeSwitchIsOff(L"") && !JaxeSwitchIsOff(L"1") && !JaxeSwitchIsOff(L"2") && !JaxeSwitchIsOff(L"on") && !JaxeSwitchIsOff(L"00"), "not off");
+
+    // JAXE_SDL_PATH: only the launcher's no-sdl folder is cleared.
+    CHECK(JaxeSdlPathIsLauncherStub(L"C:\\jaxe\\bin\\no-sdl"), "launcher stub");
+    CHECK(JaxeSdlPathIsLauncherStub(L"C:\\jaxe\\bin\\No-SDL\\"), "case and trailing slash");
+    CHECK(JaxeSdlPathIsLauncherStub(L"C:/jaxe/bin/no-sdl"), "forward slashes");
+    CHECK(JaxeSdlPathIsLauncherStub(L"no-sdl"), "bare name");
+    CHECK(!JaxeSdlPathIsLauncherStub(L"C:\\jaxe\\bin"), "jaxe's own bin folder is not the stub");
+    CHECK(!JaxeSdlPathIsLauncherStub(L"D:\\tools\\sdl3"), "a custom SDL folder is not the stub");
+    CHECK(!JaxeSdlPathIsLauncherStub(L"C:\\x\\my-no-sdl"), "name must be exactly no-sdl");
+    CHECK(!JaxeSdlPathIsLauncherStub(L"C:\\x\\no-sdl\\sub"), "only the last component counts");
+    CHECK(!JaxeSdlPathIsLauncherStub(L"") && !JaxeSdlPathIsLauncherStub(nullptr), "empty and null");
+
+    // The plan.
+    JaxeNativePlan p = PlanJaxeNativeEnv(false, nullptr, nullptr, L"C:\\jaxe\\bin\\no-sdl");
+    CHECK(!p.enabled && p.triggers == JENV_KEEP && p.haptics == JENV_KEEP && p.sdlPath == JENV_KEEP, "disabled: nothing changes");
+    p = PlanJaxeNativeEnv(true, nullptr, nullptr, nullptr);
+    CHECK(p.enabled && p.triggers == JENV_SET_OFF && p.haptics == JENV_SET_OFF && p.sdlPath == JENV_KEEP, "all unset: both switches set, nothing to clear");
+    p = PlanJaxeNativeEnv(true, L"1", nullptr, L"C:\\jaxe\\bin\\no-sdl");
+    CHECK(p.triggers == JENV_SET_OFF && p.haptics == JENV_SET_OFF && p.sdlPath == JENV_CLEAR, "12.10.x launcher with a DualSense: set, set, clear");
+    p = PlanJaxeNativeEnv(true, L"0", L"off", nullptr);
+    CHECK(p.triggers == JENV_KEEP && p.haptics == JENV_KEEP && p.sdlPath == JENV_KEEP, "already off: left as they are");
+    p = PlanJaxeNativeEnv(true, L"2", L"3", L"D:\\my\\sdl");
+    CHECK(p.triggers == JENV_SET_OFF && p.haptics == JENV_SET_OFF && p.sdlPath == JENV_KEEP, "test modes are overridden, a custom SDL folder is kept");
+    p = PlanJaxeNativeEnv(true, L"", L"", L"");
+    CHECK(p.triggers == JENV_SET_OFF && p.haptics == JENV_SET_OFF && p.sdlPath == JENV_KEEP, "empty values are not off; empty SDL path means jaxe's own folder");
+
+    // The one log line.
+    char line[1800];
+    p = PlanJaxeNativeEnv(true, L"1", nullptr, L"C:\\jaxe\\bin\\no-sdl");
+    FormatJaxeNativeLine(line, sizeof(line), p, L"1", nullptr, L"C:\\jaxe\\bin\\no-sdl", 0);
+    CHECK(strcmp(line, "JaxeNative: DisableJaxeNative=1 JAXE_DS_TRIGGERS=0 (was '1') JAXE_DS_HAPTICS=0 (was unset) JAXE_SDL_PATH cleared (was C:\\jaxe\\bin\\no-sdl); SDL3 stays the pad source") == 0, "success line: %s", line);
+    p = PlanJaxeNativeEnv(true, L"off", L"0", nullptr);
+    FormatJaxeNativeLine(line, sizeof(line), p, L"off", L"0", nullptr, 0);
+    CHECK(strcmp(line, "JaxeNative: DisableJaxeNative=1 JAXE_DS_TRIGGERS=0 (already off) JAXE_DS_HAPTICS=0 (already 0) JAXE_SDL_PATH not set; SDL3 stays the pad source") == 0, "already-off line: %s", line);
+    p = PlanJaxeNativeEnv(true, nullptr, nullptr, L"D:\\my\\sdl");
+    FormatJaxeNativeLine(line, sizeof(line), p, nullptr, nullptr, L"D:\\my\\sdl", 0);
+    CHECK(strstr(line, "JAXE_SDL_PATH left at D:\\my\\sdl (not the launcher's no-sdl folder); Jaxe takes SDL3 from JAXE_SDL_PATH") != nullptr, "custom path line: %s", line);
+    p = PlanJaxeNativeEnv(true, L"1", L"1", L"C:\\b\\no-sdl");
+    FormatJaxeNativeLine(line, sizeof(line), p, L"1", L"1", L"C:\\b\\no-sdl", 1 | 4);
+    CHECK(strstr(line, "JAXE_DS_TRIGGERS could not be changed") && strstr(line, "JAXE_DS_HAPTICS=0 (was '1')") && strstr(line, "JAXE_SDL_PATH could not be cleared") && strstr(line, "Jaxe takes SDL3 from JAXE_SDL_PATH"), "failure line: %s", line);
+    p = PlanJaxeNativeEnv(false, L"1", nullptr, nullptr);
+    FormatJaxeNativeLine(line, sizeof(line), p, L"1", nullptr, nullptr, 0);
+    CHECK(strcmp(line, "JaxeNative: DisableJaxeNative=0, Jaxe's environment left as it is") == 0, "disabled line: %s", line);
+    // Non-ASCII values are logged with '?', and a tiny buffer never overruns.
+    p = PlanJaxeNativeEnv(true, L"\u00e9", nullptr, nullptr);
+    FormatJaxeNativeLine(line, sizeof(line), p, L"\u00e9", nullptr, nullptr, 0);
+    CHECK(strstr(line, "(was '?')") != nullptr, "non-ASCII: %s", line);
+    char tiny[16];
+    FormatJaxeNativeLine(tiny, sizeof(tiny), p, L"1", nullptr, nullptr, 0);
+    CHECK(strlen(tiny) < sizeof(tiny), "truncated safely");
+}
+
 int main() {
     TestLegacyUsbIdentical();
     TestBluetoothFraming();
@@ -854,6 +952,7 @@ int main() {
     TestFieldEffects();
     TestFieldAuto();
     TestImageIdentity();
+    TestJaxeNative();
     if (g_fails) { printf("FAILED: %d checks, %d failed\n", g_checks, g_fails); return 1; }
     printf("ALL PASS: %d checks, 0 failed\n", g_checks);
     return 0;

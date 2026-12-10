@@ -178,6 +178,51 @@ static int ReadIniInt(const wchar_t* section, const wchar_t* key, int def, int l
     return v < lo ? lo : (v > hi ? hi : v);
 }
 
+// [General] DisableJaxeNative (default 1): jaxe 2026.12.10.1+ reads the DualSense itself and
+// hooks the title's pad-apply slot (JAXE_DS_TRIGGERS), streams audio haptics (JAXE_DS_HAPTICS)
+// and, from its launcher, hides SDL3 from the process (JAXE_SDL_PATH = bin\no-sdl). All three
+// are environment variables jaxe reads lazily after it has loaded the mods (apps/jaxe main.rs:
+// load_mods(), then run.rs: install_dualsense_triggers() / gameinput's SDL start), so this .asi
+// sets them from DllMain, before anything else here. Only kernel32 calls: loader-lock safe.
+static std::atomic<int> g_jaxeNativeOn{ 0 };   // DisableJaxeNative=1: the env changes were attempted at load
+static char g_jaxeNativeLine[1800] = "";       // the one "JaxeNative:" log line, written once logging has started
+
+static int ReadDisableJaxeNative() {
+    if (!ResolveIniPath()) return 1;
+    HANDLE f = CreateFileW(g_iniPath, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return 1; // no ini: the default
+    static char buf[65536];                 // [General] is at the top; the first 64 KiB are plenty
+    DWORD got = 0;
+    BOOL ok = ReadFile(f, buf, DWORD(sizeof(buf)), &got, nullptr);
+    CloseHandle(f);
+    if (!ok) return 1;
+    return IniLookupInt(buf, IniNarrowUtf16(buf, got), "General", "DisableJaxeNative", 1, 0, 1);
+}
+
+// Current value of an environment variable, nullptr when it is not set.
+static const wchar_t* GetEnvW(const wchar_t* name, wchar_t* buf, DWORD cap) {
+    SetLastError(0);
+    DWORD n = GetEnvironmentVariableW(name, buf, cap);
+    if (n == 0) { if (GetLastError() == ERROR_ENVVAR_NOT_FOUND) return nullptr; buf[0] = 0; return buf; }
+    if (n >= cap) buf[cap - 1] = 0; // longer than the buffer: truncated, still "set"
+    return buf;
+}
+
+static void ApplyJaxeNativeOff() {
+    const bool enabled = ReadDisableJaxeNative() != 0;
+    wchar_t t[1024], h[1024], p[1024];
+    const wchar_t* prevTrig = GetEnvW(L"JAXE_DS_TRIGGERS", t, 1024);
+    const wchar_t* prevHap  = GetEnvW(L"JAXE_DS_HAPTICS",  h, 1024);
+    const wchar_t* prevSdl  = GetEnvW(L"JAXE_SDL_PATH",    p, 1024);
+    const JaxeNativePlan plan = PlanJaxeNativeEnv(enabled, prevTrig, prevHap, prevSdl);
+    int failed = 0;
+    if (plan.triggers == JENV_SET_OFF && !SetEnvironmentVariableW(L"JAXE_DS_TRIGGERS", L"0")) failed |= 1;
+    if (plan.haptics  == JENV_SET_OFF && !SetEnvironmentVariableW(L"JAXE_DS_HAPTICS",  L"0")) failed |= 2;
+    if (plan.sdlPath  == JENV_CLEAR   && !SetEnvironmentVariableW(L"JAXE_SDL_PATH", nullptr)) failed |= 4;
+    FormatJaxeNativeLine(g_jaxeNativeLine, sizeof(g_jaxeNativeLine), plan, prevTrig, prevHap, prevSdl, failed);
+    g_jaxeNativeOn.store(enabled ? 1 : 0, std::memory_order_relaxed);
+}
+
 // [GameHook]: the game's own trigger effects and lightbar. On by default (Triggers=1,
 // Lightbar=1, confirmed on hardware with GTA6 1.0.2.1); LogEffects stays off.
 struct GameHookConfig {
@@ -1492,12 +1537,24 @@ static int InstallTitleHook(bool allowFallback, uint64_t slotElapsedMs) {
             return HOOK_RETRY_SLOT;
         }
         if (!(jaxeOwned && g_gh.chainJaxe)) {
-            LogMsg("GameHook: slot holds 0x%llX, not the apply method 0x%llX%s%ls; not hooking%s",
-                   (unsigned long long)cur, (unsigned long long)fn, jaxeOwned ? " (code in " : "", jaxeOwned ? mod : L"",
-                   jaxeOwned ? "). JAXE_DS_TRIGGERS=1 swaps this slot itself: unset it, or set [GameHook] ChainJaxeHook=1" : "");
+            if (g_jaxeNativeOn.load(std::memory_order_relaxed))
+                LogMsg("GameHook: slot holds 0x%llX, not the apply method 0x%llX (code in %ls); not hooking. "
+                       "DisableJaxeNative=1 came too late: jaxe had already redirected the apply slot, so it read its switches before this .asi loaded "
+                       "(or this jaxe build does not honour JAXE_DS_TRIGGERS), and its own DualSense writes will alternate with ours. "
+                       "Fix: put JAXE_DS_TRIGGERS=0;JAXE_DS_HAPTICS=0 in the launcher under System > Advanced switches; "
+                       "as a last resort set [GameHook] ChainJaxeHook=1 (jaxe then keeps writing its own reports)",
+                       (unsigned long long)cur, (unsigned long long)fn, mod);
+            else
+                LogMsg("GameHook: slot holds 0x%llX, not the apply method 0x%llX (code in %ls); not hooking. "
+                       "jaxe's JAXE_DS_TRIGGERS swaps this slot itself. Set [General] DisableJaxeNative=1 (the default), "
+                       "or put JAXE_DS_TRIGGERS=0;JAXE_DS_HAPTICS=0 in the launcher under System > Advanced switches, "
+                       "or as a last resort set [GameHook] ChainJaxeHook=1",
+                       (unsigned long long)cur, (unsigned long long)fn, mod);
             return HOOK_DONE;
         }
-        LogMsg("GameHook: slot already redirected into %ls; chaining (ChainJaxeHook=1)", mod);
+        LogMsg("GameHook: slot already redirected into %ls; chaining (ChainJaxeHook=1)%s", mod,
+               g_jaxeNativeOn.load(std::memory_order_relaxed)
+                   ? "; DisableJaxeNative=1 came too late for this jaxe, so its own DualSense writes continue beside ours" : "");
     }
     DWORD oldProt = 0;
     if (!VirtualProtect(reinterpret_cast<void*>(slot), 8, PAGE_READWRITE, &oldProt)) {
@@ -1530,25 +1587,57 @@ static void RemoveTitleHook() {
     g_titleHooked.store(false);
 }
 
+static bool SdlLoaded() { return GetModuleHandleW(L"SDL3.dll") != nullptr; }
+
 static void LogCoexistence() {
     char trig[16] = "", light[32] = "", ds[16] = "";
     GetEnvironmentVariableA("JAXE_DS_TRIGGERS", trig, sizeof(trig));
     GetEnvironmentVariableA("JAXE_DS_LIGHTBAR", light, sizeof(light));
     GetEnvironmentVariableA("JAXE_DUALSENSE", ds, sizeof(ds));
-    bool sdl = GetModuleHandleW(L"SDL3.dll") != nullptr;
-    if (Verbose()) LogMsg("Coexistence: SDL3.dll loaded=%d JAXE_DS_TRIGGERS='%s' JAXE_DS_LIGHTBAR='%s' JAXE_DUALSENSE='%s' ExclusiveOutput=%d",
-           sdl ? 1 : 0, trig, light, ds, g_exclusiveOutput.load());
-    if (!sdl && strcmp(ds, "0") != 0)
-        LogMsg("Coexistence: no SDL3.dll, so jaxe reads the DualSense itself and writes its own output reports "
-               "(rumble, and triggers/lightbar with JAXE_DS_TRIGGERS/JAXE_DS_LIGHTBAR) on every change; "
-               "they will alternate with ours, and our rumble hooks see no rumble. Put SDL3.dll back in jaxe's bin folder.");
+    bool sdl = SdlLoaded();
+    if (Verbose()) LogMsg("Coexistence: SDL3.dll loaded=%d JAXE_DS_TRIGGERS='%s' JAXE_DS_LIGHTBAR='%s' JAXE_DUALSENSE='%s' ExclusiveOutput=%d DisableJaxeNative=%d",
+           sdl ? 1 : 0, trig, light, ds, g_exclusiveOutput.load(), g_jaxeNativeOn.load());
     if (trig[0] == '1' && !g_gh.chainJaxe && g_gh.titleHook && g_gh.Wanted())
-        LogMsg("Coexistence: JAXE_DS_TRIGGERS=1 redirects the same slot; our title hook will refuse it (unset it or ChainJaxeHook=1)");
+        LogMsg("Coexistence: JAXE_DS_TRIGGERS=1 redirects the same slot; our title hook will refuse it "
+               "(set [General] DisableJaxeNative=1, or ChainJaxeHook=1 as a last resort)");
+}
+
+// Where jaxe looks for SDL3.dll: the folder JAXE_SDL_PATH names, else the host exe's folder.
+static bool SdlFileExists(wchar_t* path, size_t cap) {
+    wchar_t dir[MAX_PATH * 2] = L"";
+    DWORD n = GetEnvironmentVariableW(L"JAXE_SDL_PATH", dir, DWORD(sizeof(dir) / sizeof(dir[0])));
+    if (n == 0 || n >= sizeof(dir) / sizeof(dir[0])) {
+        n = GetModuleFileNameW(nullptr, dir, DWORD(sizeof(dir) / sizeof(dir[0])));
+        if (n == 0 || n >= sizeof(dir) / sizeof(dir[0])) { path[0] = 0; return false; }
+        wchar_t* slash = nullptr;
+        for (wchar_t* c = dir; *c; ++c) if (*c == L'\\' || *c == L'/') slash = c;
+        if (slash) *slash = 0;
+    }
+    swprintf(path, cap, L"%ls\\SDL3.dll", dir);
+    return GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES;
+}
+
+// Once a pad is open (or SDL3 shows up): is SDL3 the pad source, as our SDL hooks need?
+static void ReportSdlPadSource(bool loaded) {
+    if (loaded) { LogMsg("JaxeNative: SDL3.dll is loaded in jaxe; SDL is the pad source, so our rumble and effect hooks see jaxe's calls"); return; }
+    wchar_t where[MAX_PATH * 2 + 16] = L"";
+    const bool there = SdlFileExists(where, sizeof(where) / sizeof(where[0]));
+    const char* fix = "Fix: put JAXE_DS_TRIGGERS=0;JAXE_DS_HAPTICS=0 in the launcher under System > Advanced switches (the launcher then keeps SDL), "
+                      "or as a last resort set [GameHook] ChainJaxeHook=1 (jaxe keeps writing its own reports)";
+    if (there)
+        LogMsg("JaxeNative: WARNING SDL3.dll exists (%ls) but jaxe did not load it, so jaxe reads the pad itself: its rumble writes alternate with ours and our SDL hooks see nothing. %s. %s",
+               where,
+               g_jaxeNativeOn.load() ? "DisableJaxeNative=1 was too late: jaxe read JAXE_SDL_PATH before this .asi loaded"
+                                     : "DisableJaxeNative=0, so JAXE_SDL_PATH was left alone (set [General] DisableJaxeNative=1 to let this .asi clear the launcher's no-sdl)",
+               fix);
+    else
+        LogMsg("JaxeNative: WARNING no SDL3.dll next to jaxe (looked for %ls): this jaxe build has no SDL pad source (older builds read the pad over XInput/HID themselves), "
+               "so our SDL rumble hooks see nothing, jaxe's own writes alternate with ours, and only the title hook can carry effects. %s", where, fix);
 }
 
 static DWORD WINAPI GameHookThread(LPVOID) {
     uint64_t start = NowMs();
-    bool coexLogged = false, done = !(g_gh.titleHook && g_gh.Wanted()), lostLogged = false;
+    bool coexLogged = false, done = !(g_gh.titleHook && g_gh.Wanted()), lostLogged = false, sdlChecked = false;
     uint64_t nextStatus = start + 30000, slotSince = 0;
     if (!done)
         LogMsg("GameHook: looking for the title module (Module=%ls, BuildHash=%ls, ImageSize=%s0x%llX, fallback after %d s, timeout %d s)", g_gh.module, g_gh.buildHash,
@@ -1557,6 +1646,12 @@ static DWORD WINAPI GameHookThread(LPVOID) {
     while (g_running.load()) {
         uint64_t now = NowMs();
         if (!coexLogged && now - start >= 15000) { LogCoexistence(); coexLogged = true; }
+        if (!sdlChecked) {
+            // SDL3 starts with the title's input, after the .asi: report it once a pad is open (or SDL shows up).
+            if (SdlLoaded()) { ReportSdlPadSource(true); sdlChecked = true; }
+            else if (now - start >= 45000 && g_openCount.load(std::memory_order_relaxed) > 0) { ReportSdlPadSource(false); sdlChecked = true; }
+            else if (now - start >= 600000) sdlChecked = true; // no pad ever opened: nothing to say
+        }
         if (!done) {
             bool allowFallback = now - start >= uint64_t(g_gh.preferNameSec) * 1000;
             int r = InstallTitleHook(allowFallback, slotSince ? now - slotSince : 0);
@@ -1578,7 +1673,7 @@ static DWORD WINAPI GameHookThread(LPVOID) {
             LogMsg("GameHook: the slot no longer points at our hook (someone else changed it); title effects stop");
             lostLogged = true;
         }
-        if (done && coexLogged && (!g_titleHooked.load() || lostLogged)) break;
+        if (done && coexLogged && sdlChecked && (!g_titleHooked.load() || lostLogged)) break;
         Sleep(done ? 2000 : (slotSince ? 1000 : 500));
     }
     return 0;
@@ -2104,8 +2199,10 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID lpReserved) {
         DisableThreadLibraryCalls(hModule);
         g_hModule = hModule;
         g_attachMs = NowMs();
+        ApplyJaxeNativeOff(); // first: jaxe reads these switches right after it has loaded the mods
         RotateLogOnLaunch();
         LogMsg("DualSenseBridge loaded (build %s)", DSB_BUILD);
+        LogMsg("%s", g_jaxeNativeLine);
         PatchAllModules();
         g_hReaderThread = CreateThread(nullptr, 0, HidPollThread, nullptr, 0, nullptr);
         CreateThread(nullptr, 0, RumbleWriterThread, nullptr, 0, nullptr);
