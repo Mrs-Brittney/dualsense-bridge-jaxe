@@ -10,8 +10,10 @@
 #include <cstring>
 #include <atomic>
 
+#ifdef _MSC_VER
 #pragma comment(lib, "hid.lib")
 #pragma comment(lib, "setupapi.lib")
+#endif
 
 constexpr USHORT SONY_VID        = 0x054C;
 constexpr USHORT DS_PID_STANDARD = 0x0CE6;
@@ -287,24 +289,29 @@ static DWORD WINAPI Hook_XInputSetState(DWORD dwUserIndex, XINPUT_VIBRATION* pVi
     return Orig_XInputSetState ? Orig_XInputSetState(dwUserIndex, pVibration) : ERROR_DEVICE_NOT_CONNECTED;
 }
 
+// Function-pointer casts go through a generic function type so they are explicit
+// (and -Wcast-function-type clean on mingw-w64); the bits are unchanged.
+template <class To, class From>
+static To FnCast(From f) { return reinterpret_cast<To>(reinterpret_cast<void (*)(void)>(f)); }
+
 static FARPROC WINAPI Hook_GetProcAddress(HMODULE hModule, LPCSTR lpProcName) {
     FARPROC proc = Orig_GetProcAddress ? Orig_GetProcAddress(hModule, lpProcName) : nullptr;
     if (proc && HIWORD(lpProcName) != 0) {
         if (strcmp(lpProcName, "SDL_RumbleGamepad") == 0) {
-            if (!Orig_SDL_RumbleGamepad) Orig_SDL_RumbleGamepad = (PFN_SDL_RumbleGamepad)proc;
-            return (FARPROC)Hook_SDL_RumbleGamepad;
+            if (!Orig_SDL_RumbleGamepad) Orig_SDL_RumbleGamepad = FnCast<PFN_SDL_RumbleGamepad>(proc);
+            return FnCast<FARPROC>(Hook_SDL_RumbleGamepad);
         }
         if (strcmp(lpProcName, "SDL_RumbleJoystick") == 0) {
-            if (!Orig_SDL_RumbleJoystick) Orig_SDL_RumbleJoystick = (PFN_SDL_RumbleJoystick)proc;
-            return (FARPROC)Hook_SDL_RumbleJoystick;
+            if (!Orig_SDL_RumbleJoystick) Orig_SDL_RumbleJoystick = FnCast<PFN_SDL_RumbleJoystick>(proc);
+            return FnCast<FARPROC>(Hook_SDL_RumbleJoystick);
         }
         if (strcmp(lpProcName, "XInputGetState") == 0) {
-            if (!Orig_XInputGetState) Orig_XInputGetState = (PFN_XInputGetState)proc;
-            return (FARPROC)Hook_XInputGetState;
+            if (!Orig_XInputGetState) Orig_XInputGetState = FnCast<PFN_XInputGetState>(proc);
+            return FnCast<FARPROC>(Hook_XInputGetState);
         }
         if (strcmp(lpProcName, "XInputSetState") == 0) {
-            if (!Orig_XInputSetState) Orig_XInputSetState = (PFN_XInputSetState)proc;
-            return (FARPROC)Hook_XInputSetState;
+            if (!Orig_XInputSetState) Orig_XInputSetState = FnCast<PFN_XInputSetState>(proc);
+            return FnCast<FARPROC>(Hook_XInputSetState);
         }
     }
     return proc;
