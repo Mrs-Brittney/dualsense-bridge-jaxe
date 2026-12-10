@@ -33,6 +33,19 @@ static std::atomic<int>      g_eventLogCount{ 0 };
 
 static XINPUT_STATE g_dsState{};
 
+static HMODULE g_hModule = nullptr;        // this .asi, set in DllMain
+static HANDLE  g_hReaderThread = nullptr;  // HidPollThread, for cancelling its blocking ReadFile
+static std::atomic<uint32_t> g_openCount{ 0 }; // incremented on every device open
+
+static LARGE_INTEGER g_qpf{};
+static uint64_t NowMs() {
+    LARGE_INTEGER freq = g_qpf;
+    if (!freq.QuadPart) { QueryPerformanceFrequency(&freq); g_qpf = freq; } // same value from every thread
+    LARGE_INTEGER c{};
+    QueryPerformanceCounter(&c);
+    return uint64_t(c.QuadPart / freq.QuadPart) * 1000ull + uint64_t(c.QuadPart % freq.QuadPart) * 1000ull / uint64_t(freq.QuadPart);
+}
+
 static void LogMsg(const char* fmt, ...) {
     FILE* f = nullptr;
     if (fopen_s(&f, "DualSenseBridge.log", "a") == 0 && f) {
@@ -104,16 +117,90 @@ static BYTE NextBtSeqLocked() {
     return s;
 }
 
+// --- 0. Optional DualSenseBridge.ini next to the .asi ---
+// The path comes from this module's own file name (not the working directory).
+// A missing file or key keeps the defaults below. Read on the writer thread,
+// never under the loader lock.
+static wchar_t g_iniPath[MAX_PATH * 4] = L"";
+static bool    g_iniFound = false;
+
+static bool ResolveIniPath() {
+    if (!g_hModule) return false;
+    DWORD n = GetModuleFileNameW(g_hModule, g_iniPath, DWORD(sizeof(g_iniPath) / sizeof(g_iniPath[0])));
+    if (n == 0 || n >= DWORD(sizeof(g_iniPath) / sizeof(g_iniPath[0]))) { g_iniPath[0] = 0; return false; }
+    wchar_t* slash = nullptr;
+    for (wchar_t* c = g_iniPath; *c; ++c) {
+        if (*c == L'\\' || *c == L'/') slash = c;
+    }
+    const wchar_t name[] = L"DualSenseBridge.ini";
+    size_t dirLen = slash ? size_t(slash - g_iniPath) + 1 : 0;
+    if (dirLen + (sizeof(name) / sizeof(name[0])) > sizeof(g_iniPath) / sizeof(g_iniPath[0])) { g_iniPath[0] = 0; return false; }
+    memcpy(g_iniPath + dirLen, name, sizeof(name));
+    return true;
+}
+
+// Bridge-wide options. Defaults keep the original output; see DualSenseBridge.ini.
+struct BridgeConfig {
+    int writeRetry       = 1;     // [General] WriteRetry: close + reopen after 1 s when a HID write fails
+    int consoleReset     = 1;     // [General] ConsoleReset: reset triggers when the console window closes
+};
+static BridgeConfig g_cfg;
+
+static int ReadIniInt(const wchar_t* section, const wchar_t* key, int def, int lo, int hi) {
+    if (!g_iniFound) return def;
+    int v = int(GetPrivateProfileIntW(section, key, def, g_iniPath));
+    return v < lo ? lo : (v > hi ? hi : v);
+}
+
+static void LoadBridgeConfig() {
+    BridgeConfig d;
+    g_cfg.writeRetry       = ReadIniInt(L"General", L"WriteRetry",       d.writeRetry,       0, 1);
+    g_cfg.consoleReset     = ReadIniInt(L"General", L"ConsoleReset",     d.consoleReset,     0, 1);
+    LogMsg("Config: WriteRetry=%d ConsoleReset=%d", g_cfg.writeRetry, g_cfg.consoleReset);
+}
+
+static void LoadConfig() {
+    g_iniFound = ResolveIniPath() && GetFileAttributesW(g_iniPath) != INVALID_FILE_ATTRIBUTES;
+    if (g_iniFound) LogMsg("Config: ini=%ls", g_iniPath);
+    else LogMsg("Config: no DualSenseBridge.ini next to the .asi; defaults");
+    LoadBridgeConfig();
+}
+
+// --- 0b. HID writes with close + reopen on failure ---
+static uint64_t              g_reopenNotBefore = 0; // NowMs(); OpenDualSenseLocked waits until then (under g_ioLock)
+static std::atomic<uint32_t> g_writesOk{ 0 };
+static std::atomic<uint32_t> g_writeFails{ 0 };
+
+// Writes one output report (caller holds g_ioLock). On failure, with WriteRetry=1
+// and `allowReopen`, closes the handle (cancelling the reader's blocking
+// ReadFile) and lets the reader reopen it no sooner than 1 s later.
+static bool WriteReportLocked(const BYTE* report, DWORD len, bool allowReopen = true) {
+    DWORD written = 0;
+    BOOL ok = WriteFile(g_hDevice, report, len, &written, nullptr);
+    if (ok && written == len) { g_writesOk.fetch_add(1, std::memory_order_relaxed); return true; }
+    DWORD err = ok ? ERROR_WRITE_FAULT : GetLastError();
+    uint32_t n = g_writeFails.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (!g_cfg.writeRetry || !allowReopen) return false;
+    if (n <= 20 || (n % 100) == 0) {
+        LogMsg("HID write failed #%u (err=%lu, wrote %lu/%lu); closing, reopen in 1 s", n, err, written, len);
+    }
+    HANDLE h = g_hDevice;
+    g_hDevice = INVALID_HANDLE_VALUE;
+    CancelIoEx(h, nullptr);
+    if (g_hReaderThread && GetThreadId(g_hReaderThread) != GetCurrentThreadId()) CancelSynchronousIo(g_hReaderThread);
+    CloseHandle(h);
+    g_reopenNotBefore = NowMs() + 1000;
+    return false;
+}
+
 // --- 1. Send Real Rumble & Event-Driven Trigger Effects (Worker Thread Only) ---
-static void SendDualSenseOutputLocked(BYTE leftMotor, BYTE rightMotor, bool resetAll = false) {
+static void SendDualSenseOutputLocked(BYTE leftMotor, BYTE rightMotor, bool resetAll = false, bool allowReopen = true) {
     if (g_hDevice == INVALID_HANDLE_VALUE) return;
 
     BYTE report[DS_MAX_REPORT_LEN];
     DWORD reportLen = BuildLegacyReport(report, g_isBluetooth, leftMotor, rightMotor, resetAll,
                                         g_isBluetooth ? NextBtSeqLocked() : 0);
-
-    DWORD written = 0;
-    WriteFile(g_hDevice, report, reportLen, &written, nullptr);
+    WriteReportLocked(report, reportLen, allowReopen);
 }
 
 // Fast, non-blocking hook entry: stores latest rumble values only
@@ -126,6 +213,7 @@ static void QueueGameRumble16(uint16_t lowFreq, uint16_t highFreq) {
 // --- 2. Open DualSense HID Handle ---
 static bool OpenDualSenseLocked() {
     if (g_hDevice != INVALID_HANDLE_VALUE) return true;
+    if (NowMs() < g_reopenNotBefore) return false; // back-off after a failed write
 
     GUID hidGuid;
     HidD_GetHidGuid(&hidGuid);
@@ -160,6 +248,7 @@ static bool OpenDualSenseLocked() {
                         g_hDevice = h;
                         g_isBluetooth = (caps.InputReportByteLength == 78);
                         g_btSeq = 0;
+                        g_openCount.fetch_add(1, std::memory_order_relaxed);
                         LogMsg("Opened DualSense PID=0x%04X InputLen=%u BT=%d",
                                attr.ProductID, caps.InputReportByteLength, g_isBluetooth ? 1 : 0);
                         HeapFree(GetProcessHeap(), 0, detail);
@@ -343,12 +432,62 @@ static void PatchAllModules() {
     CloseHandle(snap);
 }
 
+// --- 7. Console close: reset triggers ---
+// Closing jaxe's console window (or Ctrl+C/Ctrl+Break, logoff, shutdown) can end
+// the process without DLL_PROCESS_DETACH reaching our reset in time. The handler
+// runs on its own thread, waits up to 250 ms for g_ioLock, sends the reset once
+// and returns FALSE so jaxe's own handlers (and the default one) still run.
+static std::atomic<bool> g_consoleResetDone{ false };
+
+static BOOL WINAPI ConsoleResetHandler(DWORD type) {
+    switch (type) {
+    case CTRL_C_EVENT: case CTRL_BREAK_EVENT: case CTRL_CLOSE_EVENT:
+    case CTRL_LOGOFF_EVENT: case CTRL_SHUTDOWN_EVENT:
+        break;
+    default:
+        return FALSE;
+    }
+    if (g_consoleResetDone.exchange(true)) return FALSE;
+    for (int i = 0; i < 50; ++i) {
+        if (TryAcquireSRWLockExclusive(&g_ioLock)) {
+            if (g_hDevice != INVALID_HANDLE_VALUE) SendDualSenseOutputLocked(0, 0, true, false);
+            ReleaseSRWLockExclusive(&g_ioLock);
+            LogMsg("Console event %lu: triggers reset", type);
+            break;
+        }
+        Sleep(5);
+    }
+    if (type == CTRL_C_EVENT || type == CTRL_BREAK_EVENT) g_consoleResetDone.store(false); // may not end the process
+    return FALSE;
+}
+
+static void InstallConsoleResetHandler() {
+    if (!SetConsoleCtrlHandler(ConsoleResetHandler, TRUE)) {
+        LogMsg("ConsoleReset: SetConsoleCtrlHandler failed (err=%lu)", GetLastError());
+    }
+}
+
 // Dedicated output/rumble writer thread so game/input threads never block on HID writes or file I/O
 static DWORD WINAPI RumbleWriterThread(LPVOID) {
+    LoadConfig();
+    if (g_cfg.consoleReset) InstallConsoleResetHandler();
     uint32_t lastPacked = 0xFFFFFFFFu;
+    uint32_t lastOpen = g_openCount.load(std::memory_order_relaxed);
+    BYTE lastL = 0, lastR = 0;
     while (g_running.load()) {
-        if (!g_hasPendingRumble.exchange(false, std::memory_order_acq_rel)) {
+        bool pending = g_hasPendingRumble.exchange(false, std::memory_order_acq_rel);
+        // After a reopen (WriteRetry), resend the last rumble once: the open only sent a reset.
+        bool reopened = g_cfg.writeRetry && lastPacked != 0xFFFFFFFFu &&
+                        g_openCount.load(std::memory_order_relaxed) != lastOpen;
+        if (!pending && !reopened) {
             Sleep(2);
+            continue;
+        }
+        lastOpen = g_openCount.load(std::memory_order_relaxed);
+        if (!pending) {
+            AcquireSRWLockExclusive(&g_ioLock);
+            if (g_hDevice != INVALID_HANDLE_VALUE) SendDualSenseOutputLocked(lastL, lastR, (lastL == 0 && lastR == 0));
+            ReleaseSRWLockExclusive(&g_ioLock);
             continue;
         }
 
@@ -362,6 +501,7 @@ static DWORD WINAPI RumbleWriterThread(LPVOID) {
             continue;
         }
         lastPacked = packed;
+        lastL = lMot; lastR = rMot;
 
         if (lMot >= 150 || rMot >= 150) {
             int n = g_eventLogCount.fetch_add(1) + 1;
@@ -414,7 +554,7 @@ static DWORD WINAPI HidPollThread(LPVOID) {
 
     AcquireSRWLockExclusive(&g_ioLock);
     if (g_hDevice != INVALID_HANDLE_VALUE) {
-        SendDualSenseOutputLocked(0, 0, true);
+        SendDualSenseOutputLocked(0, 0, true, false);
         CloseHandle(g_hDevice);
         g_hDevice = INVALID_HANDLE_VALUE;
     }
@@ -432,7 +572,7 @@ static DWORD WINAPI HidPollThread(LPVOID) {
 static void ResetTriggersOnDetach() {
     if (!TryAcquireSRWLockExclusive(&g_ioLock)) return;
     if (g_hDevice != INVALID_HANDLE_VALUE) {
-        SendDualSenseOutputLocked(0, 0, true);
+        SendDualSenseOutputLocked(0, 0, true, false);
     }
     ReleaseSRWLockExclusive(&g_ioLock);
 }
@@ -440,10 +580,11 @@ static void ResetTriggersOnDetach() {
 BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(hModule);
+        g_hModule = hModule;
         RotateLogOnLaunch();
         LogMsg("DualSenseBridge loaded");
         PatchAllModules();
-        CreateThread(nullptr, 0, HidPollThread, nullptr, 0, nullptr);
+        g_hReaderThread = CreateThread(nullptr, 0, HidPollThread, nullptr, 0, nullptr);
         CreateThread(nullptr, 0, RumbleWriterThread, nullptr, 0, nullptr);
     } else if (reason == DLL_PROCESS_DETACH) {
         g_running.store(false);
