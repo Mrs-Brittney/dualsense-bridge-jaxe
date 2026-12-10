@@ -143,6 +143,118 @@ static uint32_t BuildLegacyReport(BYTE* report, bool bluetooth, BYTE leftMotor, 
     return reportLen;
 }
 
+// --- Adaptive trigger effects: the six zone-based modes ---
+// An 11-byte trigger block is [mode, p0..p9]. The zone modes split the trigger
+// travel into 10 zones (0 = rest position, 9 = fully pressed) and, per the public
+// DualSense output-report documentation, pack:
+//   [1..2] active-zone bitmask, little-endian u16 (bit n = zone n)
+//   [3..6] per-zone level minus 1, 3 bits each (zone n at bit 3n), little-endian u32
+//   0x21 feedback (resistance), 0x26 vibration with [9] = frequency in Hz,
+//   0x25 weapon: [1..2] has only the start and end zone bits, [3] = strength - 1.
+//   0x05 is the release ("off") block with all parameters zero.
+// Levels and strengths are 1-8; 0 means "no effect" and encodes as off.
+// Each encoder range-checks its arguments and returns false, leaving `out`
+// untouched, when one is out of range (the caller keeps what it had).
+constexpr BYTE TRIG_OFF = 0x05, TRIG_FEEDBACK = 0x21, TRIG_WEAPON = 0x25, TRIG_VIBRATION = 0x26;
+
+static inline void EncodeOff(BYTE out[11]) { memset(out, 0, 11); out[0] = TRIG_OFF; }
+
+// Zone block from 10 levels (0-8). All-zero levels give off.
+static inline bool EncodeZones(BYTE out[11], BYTE mode, const BYTE levels[10], int frequency) {
+    uint32_t active = 0, packed = 0;
+    for (int z = 0; z < 10; ++z) {
+        if (levels[z] > 8) return false;
+        if (levels[z] == 0) continue;
+        active |= 1u << z;
+        packed |= uint32_t(levels[z] - 1) << (3 * z);
+    }
+    if (active == 0) { EncodeOff(out); return true; }
+    memset(out, 0, 11);
+    out[0] = mode;
+    out[1] = BYTE(active & 0xFF); out[2] = BYTE(active >> 8);
+    out[3] = BYTE(packed); out[4] = BYTE(packed >> 8); out[5] = BYTE(packed >> 16); out[6] = BYTE(packed >> 24);
+    if (mode == TRIG_VIBRATION) out[9] = BYTE(frequency);
+    return true;
+}
+
+// Feedback: resistance `strength` (0-8) from zone `position` (0-9) to the end.
+static inline bool EncodeFeedback(BYTE out[11], int position, int strength) {
+    if (position < 0 || position > 9 || strength < 0 || strength > 8) return false;
+    BYTE lv[10] = {};
+    for (int z = position; z < 10; ++z) lv[z] = BYTE(strength);
+    return EncodeZones(out, TRIG_FEEDBACK, lv, 0);
+}
+
+// Weapon: resistance between zone `start` (2-7) and `end` (start+1..8) that
+// gives way past `end`; strength 0-8.
+static inline bool EncodeWeapon(BYTE out[11], int start, int end, int strength) {
+    if (start < 2 || start > 7 || end <= start || end > 8 || strength < 0 || strength > 8) return false;
+    if (strength == 0) { EncodeOff(out); return true; }
+    uint32_t zones = (1u << start) | (1u << end);
+    memset(out, 0, 11);
+    out[0] = TRIG_WEAPON;
+    out[1] = BYTE(zones & 0xFF); out[2] = BYTE(zones >> 8);
+    out[3] = BYTE(strength - 1);
+    return true;
+}
+
+// Vibration: `amplitude` (0-8) at `frequency` Hz (0-255) from zone `position` (0-9) on.
+static inline bool EncodeVibration(BYTE out[11], int position, int amplitude, int frequency) {
+    if (position < 0 || position > 9 || amplitude < 0 || amplitude > 8 || frequency < 0 || frequency > 255) return false;
+    if (amplitude == 0 || frequency == 0) { EncodeOff(out); return true; }
+    BYTE lv[10] = {};
+    for (int z = position; z < 10; ++z) lv[z] = BYTE(amplitude);
+    return EncodeZones(out, TRIG_VIBRATION, lv, frequency);
+}
+
+// Multiple-position feedback: a resistance level (0-8) per zone.
+static inline bool EncodeMultiFeedback(BYTE out[11], const BYTE strengths[10]) {
+    return EncodeZones(out, TRIG_FEEDBACK, strengths, 0);
+}
+
+// Round n/d (d > 0) to the nearest integer, halves to even.
+static inline int RoundHalfEven(int n, int d) {
+    int q = n / d, r = n % d;
+    if (r < 0) { r += d; --q; }
+    if (2 * r > d || (2 * r == d && (q & 1))) ++q;
+    return q;
+}
+
+// Slope feedback: resistance ramping linearly from `startStrength` at zone
+// `startPos` (0-8) to `endStrength` at zone `endPos` (startPos+1..9), held at
+// `endStrength` after it; strengths 1-8. Zones before startPos get none.
+static inline bool EncodeSlope(BYTE out[11], int startPos, int endPos, int startStrength, int endStrength) {
+    if (startPos < 0 || startPos > 8 || endPos <= startPos || endPos > 9) return false;
+    if (startStrength < 1 || startStrength > 8 || endStrength < 1 || endStrength > 8) return false;
+    BYTE lv[10] = {};
+    int span = endPos - startPos;
+    for (int z = startPos; z < 10; ++z) {
+        lv[z] = (z <= endPos)
+            ? BYTE(RoundHalfEven(startStrength * span + (endStrength - startStrength) * (z - startPos), span))
+            : BYTE(endStrength);
+    }
+    return EncodeZones(out, TRIG_FEEDBACK, lv, 0);
+}
+
+// Multiple-position vibration: an amplitude (0-8) per zone at `frequency` Hz.
+static inline bool EncodeMultiVibration(BYTE out[11], int frequency, const BYTE amplitudes[10]) {
+    if (frequency < 0 || frequency > 255) return false;
+    for (int z = 0; z < 10; ++z) if (amplitudes[z] > 8) return false;
+    if (frequency == 0) { EncodeOff(out); return true; }
+    return EncodeZones(out, TRIG_VIBRATION, amplitudes, frequency);
+}
+
+// 0-255 force/travel scales -> encoder scales.
+static inline int LevelFromForce(int force) { // 0-255 force byte -> level 0-8 (0 only for 0)
+    if (force <= 0) return 0;
+    int lv = (force * 8 + 127) / 255;
+    return lv < 1 ? 1 : (lv > 8 ? 8 : lv);
+}
+static inline int ZoneFromPosition(int pos) { // 0-255 travel byte -> zone 0-9
+    int z = pos * 10 / 256;
+    return z < 0 ? 0 : (z > 9 ? 9 : z);
+}
+
 // --- Throttle for the [Debug] state log: at most `hz` lines per second ---
 struct RateGate {
     uint64_t next = 0;

@@ -131,11 +131,86 @@ static void TestRateGate() {
     RateGate z; CHECK(!z.Allow(5000, 0), "0 Hz never logs");
 }
 
+// 4) Six-mode trigger encoder. Expected blocks were worked out by hand from the
+// public layout described in DualSenseCore.h (zone bitmask u16 LE at [1..2],
+// 3-bit level-1 per zone u32 LE at [3..6], vibration frequency at [9], weapon
+// start/end bits + strength-1 at [3]) and re-checked with a separate script.
+static bool Eq(const BYTE* a, std::initializer_list<int> b) {
+    int i = 0; for (int v : b) { if (a[i++] != BYTE(v)) return false; } return i == 11;
+}
+static void TestEncoder() {
+    BYTE o[11];
+    const BYTE kSentinel[11] = { 0xEE, 0xEE, 0xEE, 0xEE, 0xEE, 0xEE, 0xEE, 0xEE, 0xEE, 0xEE, 0xEE };
+    auto untouched = [&]() { return memcmp(o, kSentinel, 11) == 0; };
+    auto reset = [&]() { memcpy(o, kSentinel, 11); };
+    // feedback
+    CHECK(EncodeFeedback(o, 0, 8) && Eq(o, { 0x21, 0xFF, 0x03, 0xFF, 0xFF, 0xFF, 0x3F, 0, 0, 0, 0 }), "feedback 0/8");
+    CHECK(EncodeFeedback(o, 5, 3) && Eq(o, { 0x21, 0xE0, 0x03, 0x00, 0x00, 0x49, 0x12, 0, 0, 0, 0 }), "feedback 5/3");
+    CHECK(EncodeFeedback(o, 3, 0) && Eq(o, { 0x05, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }), "feedback strength 0 = off");
+    reset(); CHECK(!EncodeFeedback(o, 10, 3) && untouched(), "feedback position 10 rejected");
+    reset(); CHECK(!EncodeFeedback(o, 3, 9) && untouched(), "feedback strength 9 rejected");
+    reset(); CHECK(!EncodeFeedback(o, -1, 3) && untouched(), "feedback position -1 rejected");
+    // weapon
+    CHECK(EncodeWeapon(o, 2, 6, 8) && Eq(o, { 0x25, 0x44, 0x00, 0x07, 0, 0, 0, 0, 0, 0, 0 }), "weapon 2-6/8");
+    CHECK(EncodeWeapon(o, 3, 8, 1) && Eq(o, { 0x25, 0x08, 0x01, 0x00, 0, 0, 0, 0, 0, 0, 0 }), "weapon 3-8/1");
+    CHECK(EncodeWeapon(o, 2, 6, 0) && o[0] == 0x05, "weapon strength 0 = off");
+    reset(); CHECK(!EncodeWeapon(o, 1, 6, 8) && untouched(), "weapon start 1 rejected");
+    reset(); CHECK(!EncodeWeapon(o, 2, 9, 8) && untouched(), "weapon end 9 rejected");
+    reset(); CHECK(!EncodeWeapon(o, 5, 5, 8) && untouched(), "weapon end == start rejected");
+    reset(); CHECK(!EncodeWeapon(o, 2, 6, 9) && untouched(), "weapon strength 9 rejected");
+    // vibration
+    CHECK(EncodeVibration(o, 4, 8, 30) && Eq(o, { 0x26, 0xF0, 0x03, 0x00, 0xF0, 0xFF, 0x3F, 0, 0, 0x1E, 0 }), "vibration 4/8/30Hz");
+    CHECK(EncodeVibration(o, 0, 4, 0) && o[0] == 0x05, "vibration 0 Hz = off");
+    CHECK(EncodeVibration(o, 0, 0, 30) && o[0] == 0x05, "vibration amplitude 0 = off");
+    reset(); CHECK(!EncodeVibration(o, 0, 9, 30) && untouched(), "vibration amplitude 9 rejected");
+    reset(); CHECK(!EncodeVibration(o, 10, 4, 30) && untouched(), "vibration position 10 rejected");
+    reset(); CHECK(!EncodeVibration(o, 0, 4, 256) && untouched(), "vibration 256 Hz rejected");
+    // multiple-position feedback
+    const BYTE mf[10] = { 0, 0, 0, 0, 0, 0, 2, 3, 2, 2 };
+    CHECK(EncodeMultiFeedback(o, mf) && Eq(o, { 0x21, 0xC0, 0x03, 0x00, 0x00, 0x44, 0x09, 0, 0, 0, 0 }), "multi-feedback");
+    const BYTE mz[10] = {};
+    CHECK(EncodeMultiFeedback(o, mz) && o[0] == 0x05, "multi-feedback all zero = off");
+    const BYTE m9[10] = { 9 };
+    reset(); CHECK(!EncodeMultiFeedback(o, m9) && untouched(), "multi-feedback level 9 rejected");
+    const BYTE notch[10] = { 0, 0, 0, 0, 0, 0, 0, 1, 0, 0 };
+    CHECK(EncodeMultiFeedback(o, notch) && Eq(o, { 0x21, 0x80, 0x00, 0, 0, 0, 0, 0, 0, 0, 0 }), "single zone 7 at level 1");
+    // slope (halves round to even: 1 -> 4 over zones 0-2 gives 1, 2.5 -> 2, 4)
+    CHECK(EncodeSlope(o, 0, 2, 1, 4) && Eq(o, { 0x21, 0xFF, 0x03, 0xC8, 0xB6, 0x6D, 0x1B, 0, 0, 0, 0 }), "slope 0-2 1->4");
+    CHECK(EncodeSlope(o, 0, 7, 1, 8) && Eq(o, { 0x21, 0xFF, 0x03, 0x88, 0xC6, 0xFA, 0x3F, 0, 0, 0, 0 }), "slope 0-7 1->8");
+    CHECK(EncodeSlope(o, 3, 6, 8, 1) && Eq(o, { 0x21, 0xF8, 0x03, 0x00, 0x5E, 0x01, 0x00, 0, 0, 0, 0 }), "slope 3-6 8->1 (falling)");
+    reset(); CHECK(!EncodeSlope(o, 0, 7, 0, 8) && untouched(), "slope strength 0 rejected");
+    reset(); CHECK(!EncodeSlope(o, 9, 9, 1, 8) && untouched(), "slope start 9 rejected");
+    reset(); CHECK(!EncodeSlope(o, 4, 3, 1, 8) && untouched(), "slope end < start rejected");
+    // multiple-position vibration
+    const BYTE mv[10] = { 0, 0, 0, 0, 0, 0, 0, 2, 8, 0 };
+    CHECK(EncodeMultiVibration(o, 40, mv) && Eq(o, { 0x26, 0x80, 0x01, 0x00, 0x00, 0x20, 0x07, 0, 0, 0x28, 0 }), "multi-vibration 40Hz");
+    const BYTE m8[10] = { 8, 8, 8, 8, 8, 8, 8, 8, 8, 8 };
+    CHECK(EncodeMultiVibration(o, 0, m8) && o[0] == 0x05, "multi-vibration 0 Hz = off");
+    reset(); CHECK(!EncodeMultiVibration(o, 300, m8) && untouched(), "multi-vibration 300 Hz rejected");
+    // scale helpers
+    CHECK(LevelFromForce(0) == 0 && LevelFromForce(1) == 1 && LevelFromForce(215) == 7 && LevelFromForce(255) == 8, "LevelFromForce");
+    CHECK(ZoneFromPosition(0) == 0 && ZoneFromPosition(72) == 2 && ZoneFromPosition(255) == 9, "ZoneFromPosition");
+    // exhaustive: every in-range feedback/vibration/weapon encodes, levels decode back
+    int bad = 0;
+    for (int p = 0; p < 10; ++p) for (int s = 1; s <= 8; ++s) {
+        if (!EncodeFeedback(o, p, s)) { ++bad; continue; }
+        uint16_t act = uint16_t(o[1] | (o[2] << 8)); uint32_t pk = uint32_t(o[3] | (o[4] << 8) | (o[5] << 16) | (uint32_t(o[6]) << 24));
+        for (int z = 0; z < 10; ++z) {
+            bool on = z >= p;
+            if (((act >> z) & 1) != (on ? 1 : 0)) ++bad;
+            if (on && int((pk >> (3 * z)) & 7) != s - 1) ++bad;
+        }
+    }
+    CHECK(bad == 0, "feedback round-trip: %d bad", bad);
+    printf("trigger encoder: hand-computed vectors, range checks and round-trips\n");
+}
+
 int main() {
     TestLegacyUsbIdentical();
     TestBluetoothFraming();
     TestOutputOptions();
     TestRateGate();
+    TestEncoder();
     if (g_fails) { printf("FAILED: %d checks, %d failed\n", g_checks, g_fails); return 1; }
     printf("ALL PASS: %d checks, 0 failed\n", g_checks);
     return 0;

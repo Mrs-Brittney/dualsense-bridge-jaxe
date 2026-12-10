@@ -45,6 +45,10 @@ Put `DualSenseBridge.ini` next to `DualSenseBridge.asi` (the path comes from the
 | `[Lightbar] Mode` | `legacy` | `off` keeps the lightbar dark (RGB 0,0,0; player LED unchanged). Changes only the three RGB bytes. |
 | `[Debug] StateLog` | `0` | `1` writes a throttled one-line state dump (`state t=... L= R= L2= R2= rt= lt= rgb= ok= fail=`, taken from the last report actually written) `StateLogHz` (1-10, default 4) times per second, capped at `StateLogMaxLines` (default 20000) per session. |
 
+## Trigger encoder
+
+`DualSenseCore.h` has our own encoder for the six zone-based adaptive-trigger modes, written from the public DualSense output-report layout: feedback, weapon, vibration, multi-position feedback, slope feedback and multi-position vibration (`0x21` feedback, `0x25` weapon, `0x26` vibration; `0x05` off). Each encoder range-checks its arguments and refuses (returns false and keeps the previous effect) rather than clamping. Hand-computed test vectors are in `tests/core_tests.cpp`. The legacy mapping does not use it; the game-effect hook and the tuned profile do.
+
 ## Logs
 
 `DualSenseBridge.log` is written to the launch working directory. On each jaxe launch the previous log is moved to `DualSenseBridge.log.old`; a second process loading the `.asi` during the same launch (e.g. launcher + game) keeps appending instead of rotating. Heavy-rumble/event lines are capped at 200 per session; `[Debug] StateLog` lines have their own cap (`StateLogMaxLines`). On `DLL_PROCESS_DETACH` the bridge sends the trigger/rumble reset directly (try-lock, no waits under the loader lock).
