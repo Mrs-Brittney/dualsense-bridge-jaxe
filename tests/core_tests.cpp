@@ -262,8 +262,9 @@ static void TestGameEffects() {
     CHECK(ApplyGameEffect(fl, GF(1, 3, 0.2f, 0.8f, 1.0f), GFX_LAYOUT_FLOATS, true, true) == GFX_TRIGGER, "floats: slope");
     EncodeSlope(ref, 2, 8, 1, 8); CHECK(memcmp(fl.rt, ref, 11) == 0, "floats: slope 2-8 1->8");
     CHECK(ApplyGameEffect(fl, GF(1, 0, 0.5f, 0, 0), GFX_LAYOUT_FLOATS, true, true) == GFX_TRIGGER && fl.rt[0] == 0x26, "floats: rumble level");
+    CHECK(ApplyGameEffect(fl, GF(1, 0, 0.0f, 0, 0), GFX_LAYOUT_FLOATS, true, true) == GFX_TRIGGER && memcmp(fl.rt, ref, 11) == 0, "floats: zero level ends the rumble and the slope effect under it is back");
+    CHECK(ApplyGameEffect(fl, GF(1, 0, 0.0f, 0, 0), GFX_LAYOUT_FLOATS, true, true) == GFX_IGNORED, "floats: a second zero level is no change");
     memcpy(before, fl.rt, 11);
-    CHECK(ApplyGameEffect(fl, GF(1, 0, 0.0f, 0, 0), GFX_LAYOUT_FLOATS, true, true) == GFX_IGNORED && memcmp(fl.rt, before, 11) == 0, "floats: zero level = no change");
     CHECK(ApplyGameEffect(fl, GF(1, 7, 2.0f, 0, 1.0f), GFX_LAYOUT_FLOATS, true, true) == GFX_REFUSED && memcmp(fl.rt, before, 11) == 0, "floats: out-of-range refused");
     float nan = __builtin_nanf("");
     CHECK(ApplyGameEffect(fl, GF(1, 7, nan, 0, 1.0f), GFX_LAYOUT_FLOATS, true, true) == GFX_REFUSED, "floats: NaN refused");
@@ -744,20 +745,78 @@ static void TestFieldEffects() {
     float fa, fb; memcpy(&fa, a.v, 4); memcpy(&fb, b.v, 4);
     CHECK(fa > 0.29f && fa < 0.31f && fb > 0.83f && fb < 0.87f, "bytes 2-3 are the top half of a full f32 at +0x10 (%.3f, %.3f)", double(fa), double(fb));
     CHECK(!ParamsLookLikePointers(a.v) && !ParamsLookLikePointers(b.v) && !ParamsLookLikePointers(z.v) && ParamsLookLikePointers(p.v),
-          "shape 2 is pointer-shaped, shape 1 and the first line are not");
+          "bytes 4-7 of shape 2 hold an address half, those of shape 1 and the first line do not");
     GameOverlay ov; BYTE ref[11];
     CHECK(ApplyGameEffect(ov, a, GFX_LAYOUT_FLOATS, true, true) == GFX_TRIGGER && ov.ltSet && !ov.rtSet, "floats: shape 1 side 0 -> a left-trigger vibration");
     EncodeVibration(ref, 0, LevelFrom01(fa), 30 + int(fa * 40.0f + 0.5f)); CHECK(memcmp(ov.lt, ref, 11) == 0 && ov.lt[0] == 0x26, "floats: level %.3f -> vibration bytes", double(fa));
     CHECK(ApplyGameEffect(ov, b, GFX_LAYOUT_FLOATS, true, true) == GFX_TRIGGER, "floats: the 0.86 level decodes");
-    GameOverlay before = ov;
-    CHECK(ApplyGameEffect(ov, p, GFX_LAYOUT_FLOATS, true, true) == GFX_NOT_PARAMS && memcmp(&before, &ov, sizeof(ov)) == 0 && !ov.rtSet,
-          "floats: shape 2 is refused and changes nothing");
-    CHECK(ApplyGameEffect(ov, z, GFX_LAYOUT_FLOATS, true, true) == GFX_IGNORED, "floats: the zero-level first line is no effect");
+    // Shape 2 is a level object too: its +0x14.. bytes are stack padding. The 0.0195 level here is under the rumble floor.
+    CHECK(ApplyGameEffect(ov, p, GFX_LAYOUT_FLOATS, true, true) == GFX_IGNORED && !ov.rtSet, "floats: shape 2 with a 0.02 level is below the floor");
+    CHECK(ApplyGameEffect(ov, z, GFX_LAYOUT_FLOATS, true, true) == GFX_TRIGGER && ov.lt[0] == 0x05, "floats: a zero level after a left pulse ends it");
     // The old default: Layout=bytes only knows sides 2/3/4, so every field object was unknown/ignored.
     GameOverlay ob;
     CHECK(ApplyGameEffect(ob, a, GFX_LAYOUT_BYTES, true, true) == GFX_UNKNOWN && ApplyGameEffect(ob, p, GFX_LAYOUT_BYTES, true, true) == GFX_UNKNOWN &&
           !ob.ltSet && !ob.rtSet, "bytes layout: the field samples (side 0/1) decode to nothing");
     CHECK(ApplyGameEffect(ob, a, GFX_LAYOUT_FLOATS, false, true) == GFX_IGNORED, "Triggers=0 still ignores everything");
+}
+
+// The 7de9b87 field run (run-7de9b87.log, USB, GTA6 1.0.2.1 under jaxe): the adaptive
+// classes carry byte parameters on sides 2 / 3, and the rumble levels (kind 0, sides
+// 0 / 1) have stale-stack padding at +0x14.. on the right side. Line numbers are the log's.
+static GameEffect FieldFx16(uint32_t side, int kind, const char* hex) {
+    GameEffect e; e.target = side; e.kind = kind;
+    for (int i = 0; i < 16; ++i) { unsigned b = 0; sscanf(hex + i * 3, "%2x", &b); e.v[i] = BYTE(b); }
+    return e;
+}
+static void TestFieldAuto() {
+    GameOverlay ov; BYTE ref[11];
+    auto Apply = [&](const GameEffect& e) { return ApplyGameEffect(ov, e, GFX_LAYOUT_AUTO, true, true); };
+    // line 161: kind 7 on L2, ten zone strengths 1 1 1 1 1 1 1 1 2 1 (+ 0x50 trailing flag)
+    CHECK(Apply(FieldFx16(2, 7, "01 01 01 01 01 01 01 01 02 01 50 00 00 00 00 00")) == GFX_TRIGGER && ov.ltSet && !ov.rtSet, "line 161: kind 7 on L2 is a multi-position feedback");
+    { BYTE s[10] = { 1, 1, 1, 1, 1, 1, 1, 1, 2, 1 }; EncodeMultiFeedback(ref, s); }
+    CHECK(memcmp(ov.lt, ref, 11) == 0 && ov.lt[0] == 0x21, "line 161: feedback bytes (mode 0x21, 10 zones)");
+    // line 162: kind 4 on R2, 02 03 02 then stack garbage: weapon zones 2-3 strength 2
+    CHECK(Apply(FieldFx16(3, 4, "02 03 02 FF F9 7F 00 00 18 E9 0F 9B B1 00 00 00")) == GFX_TRIGGER && ov.rtSet, "line 162: kind 4 on R2 decodes");
+    EncodeWeapon(ref, 2, 3, 2); CHECK(memcmp(ov.rt, ref, 11) == 0 && ov.rt[0] == 0x25, "line 162: weapon 2-3 strength 2 (mode 0x25)");
+    // lines 1453/1454: kind 2 with pointer garbage in the parameters = off
+    CHECK(Apply(FieldFx16(2, 2, "E8 ED 1F 9B B1 00 00 00 00 00 00 00 00 00 00 00")) == GFX_TRIGGER && ov.lt[0] == 0x05, "line 1453: kind 2 on L2 = off");
+    CHECK(Apply(FieldFx16(3, 2, "E8 ED 1F 9B B1 00 00 00 00 00 00 00 00 00 00 00")) == GFX_TRIGGER && ov.rt[0] == 0x05, "line 1454: kind 2 on R2 = off");
+    // lines 3498 / 2540: kind 7 with the lower zones off
+    CHECK(Apply(FieldFx16(2, 7, "00 00 00 00 00 00 02 03 02 02 50 00 00 00 00 00")) == GFX_TRIGGER, "line 3498: kind 7 zones 6-9 = 2 3 2 2");
+    { BYTE s[10] = { 0, 0, 0, 0, 0, 0, 2, 3, 2, 2 }; EncodeMultiFeedback(ref, s); } CHECK(memcmp(ov.lt, ref, 11) == 0 && ov.lt[1] == 0xC0 && ov.lt[2] == 0x03, "line 3498: zone mask 0x03C0");
+    // line 4687: kind 3 on R2: feedback from zone 0, strength 1; line 5665: strength 0 = off
+    CHECK(Apply(FieldFx16(3, 3, "00 01 50 00 00 00 00 00 98 EE DF 9A B1 00 00 00")) == GFX_TRIGGER, "line 4687: kind 3 on R2");
+    EncodeFeedback(ref, 0, 1); CHECK(memcmp(ov.rt, ref, 11) == 0 && ov.rt[0] == 0x21 && ov.rt[1] == 0xFF && ov.rt[2] == 0x03, "line 4687: feedback from zone 0, strength 1");
+    CHECK(Apply(FieldFx16(3, 3, "00 00 51 00 00 00 00 00 98 EE DF 9A B1 00 00 00")) == GFX_TRIGGER && ov.rt[0] == 0x05, "line 5665: kind 3 strength 0 = off");
+    // Rumble levels: line 348 (left 0.402) and 349 (right 0.391, shape 2 with the padding 7FFA).
+    GameOverlay rv;
+    auto ApplyR = [&](const GameEffect& e) { return ApplyGameEffect(rv, e, GFX_LAYOUT_AUTO, true, true); };
+    CHECK(ApplyR(FieldFx16(0, 0, "00 00 CE 3E B1 00 00 00 02 00 00 00 02 00 00 00")) == GFX_TRIGGER && rv.ltSet && !rv.rtSet, "line 348: left level 0.402");
+    { BYTE s[10]; for (auto& x : s) x = 3; EncodeZones(ref, TRIG_VIBRATION, s, 46); }
+    CHECK(memcmp(rv.lt, ref, 11) == 0 && Eq(rv.lt, { 0x26, 0xFF, 0x03, 0x92, 0x24, 0x49, 0x12, 0x00, 0x00, 0x2E, 0x00 }), "line 348: out=26 FF 03 92 24 49 12 00 00 2E 00 as the dry run logged");
+    CHECK(ApplyR(FieldFx16(1, 0, "00 00 C8 3E FA 7F 00 00 90 0A A9 05 FA 7F 00 00")) == GFX_TRIGGER && rv.rtSet && rv.rt[0] == 0x26, "line 349: right level 0.391 (shape 2) decodes");
+    CHECK(ApplyR(FieldFx16(0, 0, "00 00 00 00 B1 00 00 00 02 00 00 00 02 00 00 00")) == GFX_TRIGGER && rv.lt[0] == 0x05, "line 350: left level 0 ends the pulse");
+    CHECK(ApplyR(FieldFx16(1, 0, "00 00 30 3D FA 7F 00 00 90 0A A9 05 FA 7F 00 00")) == GFX_TRIGGER && rv.rt[0] == 0x05, "line 351: right level 0.043 is under the floor, ends the pulse");
+    // A rumble pulse sits over the adaptive effect and gives it back afterwards.
+    GameOverlay mix;
+    ApplyGameEffect(mix, FieldFx16(3, 4, "02 03 02 FF F9 7F 00 00 18 E9 0F 9B B1 00 00 00"), GFX_LAYOUT_AUTO, true, true);
+    BYTE weapon[11]; memcpy(weapon, mix.rt, 11);
+    ApplyGameEffect(mix, FieldFx16(1, 0, "00 00 C8 3E FA 7F 00 00 90 0A A9 05 FA 7F 00 00"), GFX_LAYOUT_AUTO, true, true);
+    CHECK(mix.rt[0] == 0x26, "a rumble pulse overrides the weapon effect");
+    ApplyGameEffect(mix, FieldFx16(1, 0, "00 00 00 00 FA 7F 00 00 90 0A A9 05 FA 7F 00 00"), GFX_LAYOUT_AUTO, true, true);
+    CHECK(memcmp(mix.rt, weapon, 11) == 0, "after the pulse the weapon effect is back");
+    // Auto layout knows nothing of floats for the adaptive kinds, and side 0/1 of other kinds is unknown.
+    GameOverlay un;
+    CHECK(ApplyGameEffect(un, FieldFx16(1, 7, "00 00 C8 3E 00 00 00 00 00 00 00 00 00 00 00 00"), GFX_LAYOUT_AUTO, true, true) == GFX_UNKNOWN && !un.rtSet, "auto: kind 7 on side 1 is unknown");
+    CHECK(ApplyGameEffect(un, FieldFx16(2, 0, "00 00 C8 3E 00 00 00 00 00 00 00 00 00 00 00 00"), GFX_LAYOUT_AUTO, true, true) == GFX_UNKNOWN, "auto: a level on side 2 is unknown");
+    CHECK(ApplyGameEffect(un, FieldFx16(0, 0, "00 00 C8 3E 00 00 00 00 00 00 00 00 00 00 00 00"), GFX_LAYOUT_AUTO, false, true) == GFX_IGNORED && !un.ltSet, "auto: Triggers=0 ignores");
+    // A level of exactly the floor is applied, just under is not; NaN and > 1 refused.
+    GameOverlay lv; float f = RUMBLE_MIN_LEVEL; GameEffect e; e.kind = 0; e.target = 0; memcpy(e.v, &f, 4);
+    CHECK(ApplyGameEffect(lv, e, GFX_LAYOUT_AUTO, true, true) == GFX_TRIGGER, "level at the floor is applied");
+    f = 0.099f; memcpy(e.v, &f, 4);
+    CHECK(ApplyGameEffect(lv, e, GFX_LAYOUT_AUTO, true, true) == GFX_TRIGGER && lv.lt[0] == 0x05, "level just under the floor ends it");
+    f = 1.5f; memcpy(e.v, &f, 4);
+    CHECK(ApplyGameEffect(lv, e, GFX_LAYOUT_AUTO, true, true) == GFX_REFUSED, "level above 1 refused");
 }
 
 int main() {
@@ -776,6 +835,7 @@ int main() {
     TestHaptics();
     TestTitleSelection();
     TestFieldEffects();
+    TestFieldAuto();
     TestImageIdentity();
     if (g_fails) { printf("FAILED: %d checks, %d failed\n", g_checks, g_fails); return 1; }
     printf("ALL PASS: %d checks, 0 failed\n", g_checks);

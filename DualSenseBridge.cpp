@@ -40,6 +40,8 @@ static HANDLE  g_hReaderThread = nullptr;  // HidPollThread, for cancelling its 
 static std::atomic<uint32_t> g_openCount{ 0 }; // incremented on every device open
 static std::atomic<uint64_t> g_lastRumbleTick{ 0 };     // NowMs() of the last rumble call (tuned)
 static std::atomic<uint32_t> g_lastRumbleDuration{ 0 }; // SDL duration_ms of that call (0 = none)
+static std::atomic<int>      g_logEffectsNow{ 0 };       // g_gh.logEffects once the config is loaded
+static void LogInputEdges(uint8_t l2, uint8_t r2); // LogEffects: L2 / R2 press and release lines
 static std::atomic<uint8_t>  g_l2Depth{ 0 };            // latest L2 input value (0-255)
 static std::atomic<uint8_t>  g_r2Depth{ 0 };            // latest R2 input value (0-255)
 static std::atomic<bool>     g_profileTuned{ false };   // [General] profile=tuned; default legacy
@@ -172,8 +174,10 @@ struct GameHookConfig {
     int      sdl          = 1;          // Sdl: read SDL_SendGamepadEffect / SDL_SetGamepadLED calls
     int      titleHook    = 1;          // TitleHook: hook the title's pad-apply method (fallback route)
     int      logEffects   = 0;          // LogEffects: log the raw effect objects (calibration; works with Triggers=0)
-    int      layout       = GFX_LAYOUT_FLOATS; // Layout: floats (1, default; jaxe reads the objects this way) | bytes (0)
-    int      effectLogMax = 2000;       // EffectLogMax: log lines the effect/diagnostic log may write per session
+    int      layout       = GFX_LAYOUT_AUTO; // Layout: auto (default: floats for the rumble levels, bytes for the adaptive classes) | floats | bytes
+    int      effectLogMax = 2000;       // EffectLogMax: effect (fx / input) log lines per session
+    int      diagLogMax   = 1500;       // DiagLogMax: LogEffects=2 dump lines per session (a budget of its own)
+    int      diagPerKeyMax = 8;         // DiagPerKeyMax: dump groups per argument / effect class
     int      chainJaxe    = 0;          // ChainJaxeHook: accept a slot already redirected by JAXE_DS_TRIGGERS=1
     int      useRvaHints  = 1;          // UseRvaHints: fall back to ApplyRva / SlotRva for this exe build
     int      scanTimeout  = 120;        // ScanTimeoutSec: give up looking for the title module after this
@@ -214,6 +218,8 @@ static void LoadGameHookConfig() {
     g_gh.titleHook   = ReadIniInt(S, L"TitleHook",      d.titleHook,   0, 1);
     g_gh.logEffects  = ReadIniInt(S, L"LogEffects",     d.logEffects,  0, 2);
     g_gh.effectLogMax = ReadIniInt(S, L"EffectLogMax",  d.effectLogMax, 10, 100000);
+    g_gh.diagLogMax   = ReadIniInt(S, L"DiagLogMax",    d.diagLogMax,   0, 100000);
+    g_gh.diagPerKeyMax = ReadIniInt(S, L"DiagPerKeyMax", d.diagPerKeyMax, 1, 1000);
     g_gh.chainJaxe   = ReadIniInt(S, L"ChainJaxeHook",  d.chainJaxe,   0, 1);
     g_gh.useRvaHints = ReadIniInt(S, L"UseRvaHints",    d.useRvaHints, 0, 1);
     g_gh.scanTimeout = ReadIniInt(S, L"ScanTimeoutSec", d.scanTimeout, 10, 3600);
@@ -230,17 +236,19 @@ static void LoadGameHookConfig() {
     if (g_iniFound) GetPrivateProfileStringW(S, L"ApplySignature", L"", buf, 512, g_iniPath);
     for (int i = 0; i < 511; ++i) { g_gh.sig[i] = char(buf[i] < 128 ? buf[i] : '!'); if (!buf[i]) break; }
     g_gh.sig[511] = 0;
-    wchar_t lay[16] = L"floats";
-    if (g_iniFound) GetPrivateProfileStringW(S, L"Layout", L"floats", lay, 16, g_iniPath);
+    wchar_t lay[16] = L"auto";
+    if (g_iniFound) GetPrivateProfileStringW(S, L"Layout", L"auto", lay, 16, g_iniPath);
     if (_wcsicmp(lay, L"bytes") == 0) g_gh.layout = GFX_LAYOUT_BYTES;
-    else if (_wcsicmp(lay, L"floats") != 0) LogMsg("Config: invalid [GameHook] Layout '%ls'; using floats", lay);
+    else if (_wcsicmp(lay, L"floats") == 0) g_gh.layout = GFX_LAYOUT_FLOATS;
+    else if (_wcsicmp(lay, L"auto") != 0) LogMsg("Config: invalid [GameHook] Layout '%ls'; using auto", lay);
     g_exclusiveOutput = ReadIniInt(L"General", L"ExclusiveOutput", 0, 0, 1);
     g_outOpt.game.playerLeds = BYTE(g_gh.playerLeds);
+    g_logEffectsNow.store(g_gh.logEffects, std::memory_order_relaxed);
     g_ghLoaded.store(true, std::memory_order_release);
-    LogMsg("Config: GameHook Triggers=%d Lightbar=%d PlayerLeds=0x%02X Sdl=%d TitleHook=%d LogEffects=%d EffectLogMax=%d Layout=%s "
+    LogMsg("Config: GameHook Triggers=%d Lightbar=%d PlayerLeds=0x%02X Sdl=%d TitleHook=%d LogEffects=%d EffectLogMax=%d DiagLogMax=%d DiagPerKeyMax=%d Layout=%s "
            "ChainJaxeHook=%d UseRvaHints=%d ApplyRva=0x%llX SlotRva=0x%llX Module=%ls BuildHash=%ls ImageSize=0x%llX PreferNameSec=%d ListModules=%d FallbackExclude=%ls Signature=%s ExclusiveOutput=%d",
            g_gh.triggers, g_gh.lightbar, g_gh.playerLeds, g_gh.sdl, g_gh.titleHook, g_gh.logEffects, g_gh.effectLogMax,
-           g_gh.layout == GFX_LAYOUT_FLOATS ? "floats" : "bytes", g_gh.chainJaxe, g_gh.useRvaHints,
+           g_gh.diagLogMax, g_gh.diagPerKeyMax, g_gh.layout == GFX_LAYOUT_AUTO ? "auto" : (g_gh.layout == GFX_LAYOUT_FLOATS ? "floats" : "bytes"), g_gh.chainJaxe, g_gh.useRvaHints,
            (unsigned long long)g_gh.applyRva, (unsigned long long)g_gh.slotRva, g_gh.module, g_gh.buildHash, (unsigned long long)g_gh.imageSize,
            g_gh.preferNameSec, g_gh.listModules, g_gh.fallbackExclude, g_gh.sig[0] ? "set" : "none", g_exclusiveOutput.load());
     if (g_gh.imageSize & 0xFFF)
@@ -430,6 +438,7 @@ static void ParseDualSenseReport(const BYTE* buf) {
     pad.bRightTrigger = p[5];
     g_l2Depth.store(p[4], std::memory_order_relaxed);
     g_r2Depth.store(p[5], std::memory_order_relaxed);
+    if (g_logEffectsNow.load(std::memory_order_relaxed)) LogInputEdges(p[4], p[5]);
 
     switch (p[7] & 0x0F) {
         case 0: pad.wButtons |= XINPUT_GAMEPAD_DPAD_UP; break;
@@ -760,7 +769,7 @@ static void* volatile*  g_applySlot = nullptr;
 static uintptr_t        g_imgBase = 0, g_imgEnd = 0;
 static PeView           g_pe;
 static std::atomic<bool> g_titleHooked{ false };
-static std::atomic<int>  g_fxLogLines{ 0 };
+static std::atomic<int>  g_fxLogLines{ 0 }, g_diagLogLines{ 0 };
 static uint64_t g_attachMs = 0; // NowMs() at DLL_PROCESS_ATTACH: effect log times are ms since then
 static uint64_t SinceAttachMs();
 
@@ -785,7 +794,9 @@ static bool InImageData(uintptr_t p, size_t n) { return p >= g_imgBase && p + n 
 
 static uint64_t SinceAttachMs() { return NowMs() - g_attachMs; }
 
-// Budget for the effect/diagnostic log (EffectLogMax lines per session).
+// Budgets for the effect log (EffectLogMax lines per session: fx and input
+// lines) and, separately, the LogEffects=2 dumps (DiagLogMax), so the dumps
+// can never use up the lines the effect timeline needs.
 static bool FxBudget(int lines) {
     int n = g_fxLogLines.fetch_add(lines, std::memory_order_relaxed);
     if (n + lines > g_gh.effectLogMax) {
@@ -794,19 +805,42 @@ static bool FxBudget(int lines) {
     }
     return true;
 }
+static bool DiagBudget(int lines) {
+    int n = g_diagLogLines.fetch_add(lines, std::memory_order_relaxed);
+    if (n + lines > g_gh.diagLogMax) {
+        if (n <= g_gh.diagLogMax) LogMsg("GameHook: diagnostic dump cap reached (DiagLogMax=%d lines); fx lines continue", g_gh.diagLogMax);
+        return false;
+    }
+    return true;
+}
+
+// LogEffects: one line per L2 / R2 press and release, so an effect can be
+// matched to what was pressed without relying on a stopwatch. Hysteresis:
+// down at >= 40, up at <= 10 (raw 0-255).
+static void LogInputEdges(uint8_t l2, uint8_t r2) {
+    static bool down[2] = {}; static uint8_t peak[2] = {};
+    const uint8_t v[2] = { l2, r2 };
+    for (int i = 0; i < 2; ++i) {
+        if (v[i] > peak[i]) peak[i] = v[i];
+        if (!down[i] && v[i] >= 40) { down[i] = true; peak[i] = v[i]; if (FxBudget(1)) LogMsg("input t=%llu %s down (%u)", (unsigned long long)SinceAttachMs(), i ? "R2" : "L2", unsigned(v[i])); }
+        else if (down[i] && v[i] <= 10) { down[i] = false; if (FxBudget(1)) LogMsg("input t=%llu %s up (peak %u)", (unsigned long long)SinceAttachMs(), i ? "R2" : "L2", unsigned(peak[i])); }
+    }
+}
 
 static void LogRawEffect(const GameEffect& e, int result, int dry, const BYTE* out, uintptr_t vt, uintptr_t getter) {
     if (!FxBudget(1)) return;
     float f[3]; memcpy(f, e.v, sizeof(f));
+    char lvl[24] = "";
+    if (e.kind == 0) snprintf(lvl, sizeof(lvl), " level=%.3f", double(f[0]));
     char dec[48] = "";
     if (out) snprintf(dec, sizeof(dec), " dry=%d out=%02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X", dry,
                       out[0], out[1], out[2], out[3], out[4], out[5], out[6], out[7], out[8], out[9], out[10]);
     else snprintf(dec, sizeof(dec), " dry=%d", dry);
-    LogMsg("fx t=%llu kind=%d w8=%u vt=0x%llX get=0x%llX v=%02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X f=%.3f,%.3f,%.3f -> %d%s",
+    LogMsg("fx t=%llu kind=%d w8=%u vt=0x%llX get=0x%llX v=%02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X%s in=L%u/R%u -> %d%s",
            (unsigned long long)SinceAttachMs(), e.kind, e.target, (unsigned long long)(vt - g_imgBase), (unsigned long long)(getter - g_imgBase),
            e.v[0], e.v[1], e.v[2], e.v[3], e.v[4], e.v[5], e.v[6], e.v[7],
            e.v[8], e.v[9], e.v[10], e.v[11], e.v[12], e.v[13], e.v[14], e.v[15],
-           double(f[0]), double(f[1]), double(f[2]), result, dec);
+           lvl, unsigned(g_l2Depth.load(std::memory_order_relaxed)), unsigned(g_r2Depth.load(std::memory_order_relaxed)), result, dec);
 }
 
 // --- LogEffects=2: raw dump of the apply call's arguments ---
@@ -889,12 +923,14 @@ static void DumpBlock(const char* what, uintptr_t addr, size_t n, int depth, int
 }
 
 // Logs one group when its bytes changed and its key has not logged for 200 ms.
-struct DiagKey { uint64_t hash = 0, lastMs = 0; bool any = false; };
+// Each key (an argument, or an effect class) stops after DiagPerKeyMax groups.
+struct DiagKey { uint64_t hash = 0, lastMs = 0; bool any = false; int emitted = 0; };
 static void EmitGroup(DiagKey& k, const char* title) {
     uint64_t now = SinceAttachMs();
     bool changed = !k.any || k.hash != g_grpHash;
-    if (!changed || (k.any && now - k.lastMs < 200)) return;
-    if (!FxBudget(g_grpLines + 1)) return;
+    if (!changed || (k.any && now - k.lastMs < 200) || k.emitted >= g_gh.diagPerKeyMax) return;
+    if (!DiagBudget(g_grpLines + 1)) return;
+    ++k.emitted;
     k.any = true; k.hash = g_grpHash; k.lastMs = now;
     LogMsg("diag t=%llu %s", (unsigned long long)now, title);
     for (char* p = g_grp; *p;) {
@@ -939,9 +975,14 @@ static void DiagApplyCall(void* pad, const void* list, uintptr_t a3, uintptr_t a
         char title[160];
         snprintf(title, sizeof(title), "effect object #%u of %u: vtable RVA 0x%llX, vtable[1] RVA 0x%llX", i, count,
                  (unsigned long long)(vt >= g_imgBase ? vt - g_imgBase : 0), (unsigned long long)(g1 >= g_imgBase ? g1 - g_imgBase : 0));
-        int follows = 4;
-        DumpBlock("object", op, 0x80, 0, &follows);
-        EmitGroup(keys[4 + i], title);
+        int follows = 2;
+        DumpBlock("object", op, 0x40, 0, &follows);
+        // One key per effect class (vtable), not per list position.
+        static uintptr_t clsVt[8]; static int clsN = 0;
+        int ci = -1;
+        for (int c = 0; c < clsN; ++c) if (clsVt[c] == vt) ci = c;
+        if (ci < 0 && clsN < 8) { clsVt[clsN] = vt; ci = clsN++; }
+        if (ci >= 0) EmitGroup(keys[4 + ci], title);
     }
     ReleaseSRWLockExclusive(&diagLock);
 }
@@ -988,9 +1029,10 @@ static void CaptureTitleEffects(const void* list) {
             GameOverlay scratch;
             int dry = ApplyGameEffect(scratch, e, g_gh.layout, true, true);
             const BYTE* out = scratch.ltSet ? scratch.lt : (scratch.rtSet ? scratch.rt : nullptr);
+            if (e.kind == 0 || e.kind == 10) out = (e.target != 0 ? scratch.rtRumOn : scratch.ltRumOn) ? out : nullptr;
             uint64_t sig = uint64_t(uint32_t(e.kind)) * 0x9E3779B97F4A7C15ull ^ (uint64_t(e.target) << 40);
             for (int k = 0; k < 16; ++k) sig = (sig ^ e.v[k]) * 0x100000001B3ull;
-            uint32_t key = uint32_t(e.kind) * 31u + e.target * 7u + uint32_t(vt >> 4) + (ParamsLookLikePointers(e.v) ? 1u : 0u);
+            uint32_t key = uint32_t(e.kind) * 31u + e.target * 7u + uint32_t(vt >> 4);
             Seen* s = nullptr;
             for (int k = 0; k < seenN; ++k) if (seen[k].key == key) { s = &seen[k]; break; }
             uint64_t now = SinceAttachMs();

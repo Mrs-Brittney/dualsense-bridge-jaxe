@@ -81,7 +81,13 @@ static void SealOutputReport(BYTE* report, bool bluetooth) {
 struct GameOverlay {
     bool active = false;          // false: the report is left exactly as built
     bool rtSet = false, ltSet = false; // the game has set this trigger at least once
-    BYTE rt[11] = {}, lt[11] = {};
+    BYTE rt[11] = {}, lt[11] = {}; // what is sent: the rumble level over the adaptive effect
+    // The two sources behind rt/lt (see ComposeTriggers): an adaptive effect
+    // stays until the game replaces it, a rumble level only while it is > 0.
+    bool rtAdaptSet = false, ltAdaptSet = false;
+    BYTE rtAdapt[11] = {}, ltAdapt[11] = {};
+    bool rtRumOn = false, ltRumOn = false;
+    BYTE rtRum[11] = {}, ltRum[11] = {};
     bool lightSet = false;        // the game's own lightbar colour is in effect
     BYTE rgb[3] = {};
     BYTE playerLeds = 0x04;       // player-LED byte sent with the game's colour
@@ -781,7 +787,30 @@ struct TunedEngine {
 // Every value goes through our own range-checked encoder; anything out of
 // range is refused and the previous effect kept.
 constexpr uint32_t GFX_TARGET_L2 = 2, GFX_TARGET_R2 = 3, GFX_TARGET_LIGHT = 4;
-constexpr int GFX_LAYOUT_BYTES = 0, GFX_LAYOUT_FLOATS = 1;
+constexpr int GFX_LAYOUT_BYTES = 0, GFX_LAYOUT_FLOATS = 1, GFX_LAYOUT_AUTO = 2;
+
+// Rebuilds rt/lt from the two sources: a live rumble level wins, else the
+// adaptive effect, else (a rumble level just ended) trigger off so the pad
+// stops vibrating. Untouched triggers stay unset.
+static inline void ComposeTriggers(GameOverlay& ov) {
+    if (ov.rtRumOn)           { memcpy(ov.rt, ov.rtRum, 11);     ov.rtSet = true; }
+    else if (ov.rtAdaptSet)   { memcpy(ov.rt, ov.rtAdapt, 11);   ov.rtSet = true; }
+    else if (ov.rtSet)        { EncodeOff(ov.rt); }
+    if (ov.ltRumOn)           { memcpy(ov.lt, ov.ltRum, 11);     ov.ltSet = true; }
+    else if (ov.ltAdaptSet)   { memcpy(ov.lt, ov.ltAdapt, 11);   ov.ltSet = true; }
+    else if (ov.ltSet)        { EncodeOff(ov.lt); }
+}
+static inline void SetAdaptive(GameOverlay& ov, bool right, const BYTE blk[11]) {
+    if (right) { memcpy(ov.rtAdapt, blk, 11); ov.rtAdaptSet = true; }
+    else       { memcpy(ov.ltAdapt, blk, 11); ov.ltAdaptSet = true; }
+    ComposeTriggers(ov);
+}
+static inline void SetRumble(GameOverlay& ov, bool right, const BYTE* blk) { // blk null = level 0
+    bool& on = right ? ov.rtRumOn : ov.ltRumOn;
+    if (blk) memcpy(right ? ov.rtRum : ov.ltRum, blk, 11);
+    on = blk != nullptr;
+    ComposeTriggers(ov);
+}
 
 struct GameEffect {
     uint32_t target = 0; // the u32 at +8
@@ -791,10 +820,11 @@ struct GameEffect {
 
 enum GameEffectResult { GFX_IGNORED = 0, GFX_TRIGGER = 1, GFX_LIGHT = 2, GFX_REFUSED = -1, GFX_UNKNOWN = -2, GFX_NOT_PARAMS = -3 };
 
-// Field data (GTA6 1.0.2.1 under jaxe): some objects reported as kind 0 hold
-// pointers at +0x10/+0x18 instead of float parameters (bytes 4-7 = 0x00007Fxx,
-// the high half of a user-mode DLL address). A float level never looks like
-// that, so such an object is not decoded as one.
+// Field data (GTA6 1.0.2.1 under jaxe): bytes 4-7 of an object's parameters
+// can be stale stack padding (0x00007Fxx / 0x000000B1: the high half of an
+// address). A float *level* (kind 0) only uses bytes 0-3 so it is unaffected;
+// the multi-float kinds of Layout=floats use all three floats, and for those
+// such a value is not a parameter.
 static inline bool ParamsLookLikePointers(const BYTE* v) {
     uint32_t hi; memcpy(&hi, v + 4, 4);
     return hi >= 0x7000u && hi <= 0x7FFFu;
@@ -827,15 +857,20 @@ static inline bool KnownFloatKind(int k) {
     return false;
 }
 
+// A rumble level below this is treated as 0 (the title sends 1/256-step noise
+// of 0.004-0.07 between its real 0.3-1.0 pulses; one trigger-vibration step
+// of that would be a constant faint buzz).
+constexpr float RUMBLE_MIN_LEVEL = 0.10f;
+
 // Layout=floats: one trigger effect into `out`. Returns 1 = encoded, 0 = no
-// effect to apply (a zero rumble level), -1 = refused (out untouched).
+// effect to apply (a rumble level that is zero or below RUMBLE_MIN_LEVEL), -1 = refused (out untouched).
 static inline int EncodeFloatTrigger(BYTE out[11], int kind, const BYTE* v) {
     float f[3]; memcpy(f, v, sizeof(f));
     if (kind == 2) { EncodeOff(out); return 1; }
     if (kind == 0 || kind == 10) {
         float level = (kind == 10) ? float(v[0]) / 255.0f : f[0];
         if (!Unit(level)) return -1;
-        if (level <= 0.0f) return 0;
+        if (level < RUMBLE_MIN_LEVEL) return 0; // field data: 0.004-0.07 jitter between real pulses
         int amp = LevelFrom01(level); if (amp < 1) amp = 1;
         return EncodeVibration(out, 0, amp, 30 + int(level * 40.0f + 0.5f)) ? 1 : -1;
     }
@@ -867,6 +902,20 @@ static inline int EncodeFloatTrigger(BYTE out[11], int kind, const BYTE* v) {
 
 // Folds one effect into the overlay. `triggers` / `light` gate the two features.
 static inline int ApplyGameEffect(GameOverlay& ov, const GameEffect& e, int layout, bool triggers, bool light) {
+    // Trigger-rumble levels (kind 0 = float at +0x10, kind 10 = byte) travel on
+    // sides 0 (left) / 1 (right) in the auto and floats layouts. Level 0 ends it.
+    if (layout != GFX_LAYOUT_BYTES && (e.kind == 0 || e.kind == 10)) {
+        if (!triggers) return GFX_IGNORED;
+        if (e.target > 1) return GFX_UNKNOWN;
+        bool right = e.target != 0;
+        BYTE blk[11];
+        int r = EncodeFloatTrigger(blk, e.kind, e.v);
+        if (r < 0) return GFX_REFUSED;
+        bool wasOn = right ? ov.rtRumOn : ov.ltRumOn;
+        if (r == 0) { SetRumble(ov, right, nullptr); return wasOn ? GFX_TRIGGER : GFX_IGNORED; }
+        SetRumble(ov, right, blk);
+        return GFX_TRIGGER;
+    }
     if (layout == GFX_LAYOUT_FLOATS) {
         if (!triggers) return GFX_IGNORED;
         if (!KnownFloatKind(e.kind)) return GFX_UNKNOWN;
@@ -875,17 +924,16 @@ static inline int ApplyGameEffect(GameOverlay& ov, const GameEffect& e, int layo
         int r = EncodeFloatTrigger(blk, e.kind, e.v);
         if (r < 0) return GFX_REFUSED;
         if (r == 0) return GFX_IGNORED;
-        if (e.target != 0) { memcpy(ov.rt, blk, 11); ov.rtSet = true; }
-        else               { memcpy(ov.lt, blk, 11); ov.ltSet = true; }
+        SetAdaptive(ov, e.target != 0, blk);
         return GFX_TRIGGER;
     }
+    // Adaptive-trigger classes (kinds 2, 3, 4, 7, ...): byte parameters, side 2 / 3.
     if (e.target == GFX_TARGET_L2 || e.target == GFX_TARGET_R2) {
         if (!triggers) return GFX_IGNORED;
         if (!KnownTriggerKind(e.kind)) return GFX_UNKNOWN;
         BYTE blk[11];
         if (!EncodeGameTrigger(blk, e.kind, e.v)) return GFX_REFUSED; // keep the previous effect
-        if (e.target == GFX_TARGET_R2) { memcpy(ov.rt, blk, 11); ov.rtSet = true; }
-        else                           { memcpy(ov.lt, blk, 11); ov.ltSet = true; }
+        SetAdaptive(ov, e.target == GFX_TARGET_R2, blk);
         return GFX_TRIGGER;
     }
     if (e.target == GFX_TARGET_LIGHT) {
@@ -904,8 +952,8 @@ static inline int ApplyGameEffect(GameOverlay& ov, const GameEffect& e, int layo
 static inline int ApplySdlPs5Effect(GameOverlay& ov, const BYTE* d, size_t n, bool triggers, bool light) {
     if (!d || n < 47) return 0;
     int got = 0;
-    if (triggers && (d[0] & 0x04)) { memcpy(ov.rt, d + 10, 11); ov.rtSet = true; got |= 1; }
-    if (triggers && (d[0] & 0x08)) { memcpy(ov.lt, d + 21, 11); ov.ltSet = true; got |= 2; }
+    if (triggers && (d[0] & 0x04)) { SetAdaptive(ov, true, d + 10); got |= 1; }
+    if (triggers && (d[0] & 0x08)) { SetAdaptive(ov, false, d + 21); got |= 2; }
     if (light && (d[1] & 0x04)) { ov.rgb[0] = d[44]; ov.rgb[1] = d[45]; ov.rgb[2] = d[46]; ov.lightSet = true; got |= 4; }
     return got;
 }
