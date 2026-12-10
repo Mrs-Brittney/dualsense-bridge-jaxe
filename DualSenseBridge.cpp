@@ -1077,12 +1077,16 @@ static void LoadTunedConfig() {
     c.burnoutLowFreqMin  = ReadTunedInt(L"BurnoutLowFreqMin",  d.burnoutLowFreqMin,  1, 255);
     c.burnoutSustainMs   = ReadTunedInt(L"BurnoutSustainMs",   d.burnoutSustainMs,   0, 5000);
     c.sonyModes          = ReadTunedInt(L"SonyModes",          d.sonyModes,          0, 1);
+    c.notch              = ReadTunedInt(L"Notch",              d.notch,              0, 1);
+    c.notchZone          = ReadTunedInt(L"NotchZone",          d.notchZone,          0, 9);
+    c.notchStrength      = ReadTunedInt(L"NotchStrength",      d.notchStrength,      1, 8);
     LogMsg("Tuned: write=%dms impact rise>=%d/%dms release=%dms forces L/M/H/jolt=%d/%d/%d/%d gun %d-%dms x%d amp=%d aim=%d start=%d force=%d",
            c.writeIntervalMs, c.impactRiseMin, c.impactRiseWindowMs, c.impactReleaseMs,
            c.impactLightForce, c.impactMediumForce, c.impactHeavyForce, c.impactJoltForce,
            c.gunMinIntervalMs, c.gunMaxIntervalMs, c.gunMinPulses, c.gunAmplitude,
            c.aimEnable, c.aimStart, c.aimForce);
     if (c.sonyModes) LogMsg("Tuned: SonyModes=1 (tuned effects use the 0x21/0x25/0x26 zone encoder)");
+    if (c.notch) LogMsg("Tuned: Notch=1 zone=%d strength=%d (R2 bump while driving)", c.notchZone, c.notchStrength);
 }
 
 static bool SendTunedOutputLocked(const TunedOut& o) {

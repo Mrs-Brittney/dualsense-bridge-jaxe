@@ -331,6 +331,9 @@ struct TunedConfig {
     int burnoutLowFreqMin   = 145;  // same L threshold as the legacy L2 brake effect
     int burnoutSustainMs    = 300;  // sustained => pure legacy mapping (burnouts as today)
     int sonyModes           = 0;    // 1: tuned effects use the 0x21/0x25/0x26 zone encoder
+    int notch               = 0;    // 1: R2 throttle notch while driving
+    int notchZone           = 7;    // zone 0-9 of the bump (7 = ~70% of travel)
+    int notchStrength       = 2;    // bump level 1-8
 };
 static TunedConfig g_tc;
 
@@ -450,6 +453,7 @@ struct TunedEngine {
     bool     driveSeen = false; uint64_t lastDrive = 0;
 
     bool     aimActive = false; uint64_t aimBelowSince = 0;
+    bool     notchActive = false;
 
     int AvgInterval() const {
         if (intervalCount == 0) return 0;
@@ -584,6 +588,19 @@ struct TunedEngine {
                 if (now - aimBelowSince >= uint64_t(c.aimReleaseMs)) aimActive = false;
             }
         }
+        // Throttle notch: while driving, R2 gets one resistance bump at NotchZone
+        // (~70% travel) instead of the rumble-mapped R2 effect. Gunfire, impacts
+        // and burnouts (returned above) keep priority, and so do the game's own
+        // R2 effects ([GameHook]), which replace this block in the report.
+        if (c.notch && driving && !gunActive && !impactActive) {
+            BYTE lv[10] = {};
+            lv[ClampInt(c.notchZone, 0, 9)] = BYTE(ClampInt(c.notchStrength, 1, 8));
+            o.rt = RawFx(EncodeMultiFeedback(blk, lv), blk, o.rt);
+            notchActive = true;
+        } else {
+            notchActive = false;
+        }
+
         if (aimActive && o.lt.mode == 0x05) {
             o.lt = Fx(0x01, BYTE(c.aimStart), CapForce(c.aimForce));
             if (c.sonyModes) o.lt = RawFx(EncodeFeedback(blk, ZoneFromPosition(c.aimStart), LevelFromForce(CapForce(c.aimForce))), blk, o.lt);

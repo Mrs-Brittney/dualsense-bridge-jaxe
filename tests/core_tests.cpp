@@ -430,6 +430,41 @@ static void TestSonyModesWiring() {
     g_tc = saved;
 }
 
+// Throttle notch: only while driving, only with Notch=1, never over gunfire.
+static void TestNotch() {
+    TunedConfig saved = g_tc;
+    static TunedEngine e;
+    uint64_t t = 10000; TunedOut o;
+    // Notch=0: sustained engine rumble (driving) leaves R2 as the legacy mapping.
+    e = TunedEngine();
+    for (int ms = 0; ms < 1500; ms += 2) o = e.Step(t + ms, 60, 0, 0, 120, t + ms, 0);
+    CHECK(!o.rt.raw, "Notch=0: no notch");
+    // Notch=1: after DriveSustainMs of L>=40, R2 = single bump at zone 7, level 2.
+    g_tc.notch = 1;
+    e = TunedEngine();
+    bool early = false;
+    for (int ms = 0; ms < 1500; ms += 2) {
+        o = e.Step(t + ms, 60, 0, 0, 120, t + ms, 0);
+        if (ms < 500 && o.rt.raw) early = true;
+    }
+    CHECK(!early, "no notch before driving is detected");
+    CHECK(o.rt.raw && Eq(o.rt.b, { 0x21, 0x80, 0x00, 0x00, 0x00, 0x20, 0x00, 0, 0, 0, 0 }), "notch zone 7 level 2");
+    BYTE rep[DS_MAX_REPORT_LEN]; BuildTunedReport(rep, false, o);
+    CHECK(memcmp(rep + 1 + 10, o.rt.b, 11) == 0, "notch lands at R2 offset");
+    // Driving ends (no L rumble for > DriveHoldMs) -> notch goes.
+    for (int ms = 1500; ms < 4000; ms += 2) o = e.Step(t + ms, 0, 0, 0, 0, t + ms, 0);
+    CHECK(!o.rt.raw && o.rt.mode == 0x05, "notch released after driving");
+    // On foot (no driving) with Notch=1: nothing.
+    e = TunedEngine();
+    o = e.Step(t, 0, 0, 0, 200, t, 0);
+    CHECK(!o.rt.raw, "no notch on foot");
+    // Custom zone/strength.
+    g_tc.notchZone = 6; g_tc.notchStrength = 8; e = TunedEngine();
+    for (int ms = 0; ms < 1500; ms += 2) o = e.Step(t + ms, 60, 0, 0, 120, t + ms, 0);
+    CHECK(o.rt.raw && o.rt.b[1] == 0x40 && o.rt.b[2] == 0x00 && (((o.rt.b[3] | (o.rt.b[4] << 8) | (o.rt.b[5] << 16)) >> 18) & 7) == 7, "notch zone 6 level 8");
+    g_tc = saved;
+}
+
 int main() {
     TestLegacyUsbIdentical();
     TestBluetoothFraming();
@@ -442,6 +477,7 @@ int main() {
     TestSonyModesWiring();
     TestTunedOverlay();
     TestGoldensAgree();
+    TestNotch();
     if (g_fails) { printf("FAILED: %d checks, %d failed\n", g_checks, g_fails); return 1; }
     printf("ALL PASS: %d checks, 0 failed\n", g_checks);
     return 0;
