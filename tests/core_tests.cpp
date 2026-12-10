@@ -545,34 +545,81 @@ static void TestTitleSelection() {
           !PathUnderDir(L"C:\\WindowsApps\\x.dll", L"C:\\Windows") && !PathUnderDir(L"D:\\jaxe\\x.dll", L"C:\\Windows"),
           "system directory test");
 
+    const wchar_t* kExcl = L"libxess*,amd_fidelityfx*,nvngx*,sl.*,dstorage*,d3d12*";
+    TitleRules R; R.want = L"game_scarlett_master.exe"; R.selfName = L"DualSenseBridge.asi"; R.excludeList = kExcl;
     ModuleEntry m[6];
     m[0] = { L"jaxe.exe",                 0x7FF600000000ull, 0x09000000ull, true, false }; // big, but jaxe
     m[1] = { L"ntdll.dll",                0x7FFA00000000ull, 0x0C000000ull, true, true  }; // big, but system
     m[2] = { L"SDL3.dll",                 0x7FF900000000ull, 0x05000000ull, true, false };
     m[3] = { L"DualSenseBridge.asi",      0x7FF800000000ull, 0x05000000ull, true, false };
-    m[4] = { L"Game_Scarlett_Master.exe", 0x140000000ull,    0x0B06C000ull, true, false };
+    m[4] = { L"Game_Scarlett_Master.exe", 0x140000000ull,    0x0B06C000ull, true, false, true, true };
     m[5] = { L"bigother.dll",             0x180000000ull,    0x06000000ull, true, false };
     int how = -1, rej = -1;
-    int i = SelectTitleModule(m, 6, L"game_scarlett_master.exe", 0, L"DualSenseBridge.asi", &how, &rej);
+    int i = SelectTitleModule(m, 6, R, &how, &rej);
     CHECK(i == 4 && how == TITLE_BY_NAME && rej == 0, "Module name wins (i=%d how=%d)", i, how);
-    i = SelectTitleModule(m, 6, L"game_scarlett_master.exe", 0xB06C200, L"DualSenseBridge.asi", &how, &rej);
+    R.imageSize = 0xB06C200;
+    i = SelectTitleModule(m, 6, R, &how, &rej);
     CHECK(i == 4 && how == TITLE_BY_NAME, "jaxe's IMAGE_MAX as ImageSize is an upper bound and still matches");
-    i = SelectTitleModule(m, 6, L"game_scarlett_master.exe", 0xA000100, L"DualSenseBridge.asi", &how, &rej);
+    R.imageSize = 0xA000100;
+    i = SelectTitleModule(m, 6, R, &how, &rej);
     CHECK(i == 5 && how == TITLE_BY_SIZE && rej == 1, "name rejected by the ImageSize bound falls back (i=%d rej=%d)", i, rej);
-    i = SelectTitleModule(m, 6, L"other.exe", 0, L"DualSenseBridge.asi", &how, &rej);
-    CHECK(i == 4 && how == TITLE_BY_SIZE, "no name match: largest non-excluded x64 module >= 64 MiB (i=%d)", i);
+    R.imageSize = 0; R.want = L"other.exe";
+    i = SelectTitleModule(m, 6, R, &how, &rej);
+    CHECK(i == 4 && how == TITLE_BY_SIZE, "no name match: .exe over the larger-or-equal dll (i=%d)", i);
+    R.want = L"game_scarlett_master.exe";
     m[4].x64 = false;
-    i = SelectTitleModule(m, 6, L"game_scarlett_master.exe", 0, L"DualSenseBridge.asi", &how, &rej);
+    i = SelectTitleModule(m, 6, R, &how, &rej);
     CHECK(i == 5 && rej == 1, "non-x64 module never picked (i=%d)", i);
     m[5].size = 0x3FFF000;
-    i = SelectTitleModule(m, 6, L"game_scarlett_master.exe", 0, L"DualSenseBridge.asi", &how, &rej);
+    i = SelectTitleModule(m, 6, R, &how, &rej);
     CHECK(i == -1 && how == 0, "excluded / small modules only: none (i=%d)", i);
-    m[4].x64 = true; m[5].size = 0x06000000ull;
-    m[3].size = 0x0F000000ull;
-    i = SelectTitleModule(m, 6, L"", 0, L"dualsensebridge.ASI", &how, &rej);
+    m[4].x64 = true; m[5].size = 0x06000000ull; m[3].size = 0x0F000000ull;
+    R.want = L""; R.selfName = L"dualsensebridge.ASI";
+    i = SelectTitleModule(m, 6, R, &how, &rej);
     CHECK(i == 4, "our own .asi is excluded case-insensitively (i=%d)", i);
-    i = SelectTitleModule(m, 6, L"jaxe.exe", 0, L"DualSenseBridge.asi", &how, &rej);
+    R.want = L"jaxe.exe";
+    i = SelectTitleModule(m, 6, R, &how, &rej);
     CHECK(i == 0 && how == TITLE_BY_NAME, "an explicit Module name may name an excluded module");
+
+    // Fallback rules. The field case: libxess.dll, 0x4A3B000, under bin\xess.
+    R = TitleRules(); R.want = L"game_scarlett_master.exe"; R.selfName = L"DualSenseBridge.asi"; R.excludeList = kExcl;
+    R.imageSize = 0xB06C200; R.applyRva = 0xC16250; R.slotRva = 0x65F1CF0;
+    ModuleEntry xe = { L"libxess.dll", 0x7FF9F8E10000ull, 0x4A3B000ull, true, false, true, false, true };
+    CHECK(FallbackReject(xe, R) == REJ_EXCLUDED, "field case: libxess under bin\\xess is rejected as excluded");
+    xe.underJaxe = false; R.excludeList = L"";
+    CHECK(FallbackReject(xe, R) == REJ_HINTS, "libxess, not under jaxe and not on the list: still rejected, hints do not fit");
+    R.applyRva = 0; R.slotRva = 0;
+    CHECK(FallbackReject(xe, R) == REJ_NONE, "libxess would pass with no checks at all (proves each check does the work)");
+    R.excludeList = kExcl;
+    CHECK(FallbackReject(xe, R) == REJ_EXCLUDED, "...and the middleware list alone rejects it");
+    xe.underJaxe = true; R.excludeList = L"";
+    CHECK(FallbackReject(xe, R) == REJ_EXCLUDED, "...and so does the jaxe folder alone");
+    ModuleEntry t = { L"title.exe", 0x140000000ull, 0xB06C000ull, true, false, true, true, false };
+    R.applyRva = 0xC16250; R.slotRva = 0x65F1CF0;
+    CHECK(FallbackReject(t, R) == REJ_NONE, "a real-looking title passes every check");
+    t.hasExec = false; CHECK(FallbackReject(t, R) == REJ_NO_EXEC, "no executable section: rejected"); t.hasExec = true;
+    t.x64 = false; CHECK(FallbackReject(t, R) == REJ_NOT_X64, "not x64: rejected"); t.x64 = true;
+    t.size = 0x3000000; CHECK(FallbackReject(t, R) == REJ_TOO_SMALL, "under 64 MiB: rejected"); t.size = 0xB06C000;
+    R.imageSize = 0xA000000; CHECK(FallbackReject(t, R) == REJ_IMAGESIZE, "exact page-aligned ImageSize mismatch: rejected"); R.imageSize = 0;
+    // A fallback never wins while the named module is still preferred.
+    ModuleEntry list[3] = { xe, t, { L"other.dll", 0x180000000ull, 0xB06D000ull, true, false, true, false, false } };
+    R.allowFallback = false;
+    CHECK(SelectTitleModule(list, 3, R, &how, &rej) == -1, "no fallback during the prefer-name window");
+    R.allowFallback = true;
+    i = SelectTitleModule(list, 3, R, &how, &rej);
+    CHECK(i == 1 && how == TITLE_BY_SIZE, ".exe preferred over a larger .dll (i=%d)", i);
+    R.excludeList = kExcl; list[1].name = L"nvngx_dlss.dll"; // middleware name
+    i = SelectTitleModule(list, 3, R, &how, &rej);
+    CHECK(i == 2, "list-excluded title skipped, next valid one chosen (i=%d)", i);
+    list[2].size = 0x5000000; // too big for the hints? no: fits, but check the hint boundary
+    R.slotRva = 0x6000000;
+    i = SelectTitleModule(list, 3, R, &how, &rej);
+    CHECK(i == -1, "hints that do not fit reject every candidate (i=%d)", i);
+    CHECK(GlobMatchNoCase(L"libxess*", L"LibXess.dll") && GlobMatchNoCase(L"sl.*", L"sl.interposer.dll") &&
+          !GlobMatchNoCase(L"sl.*", L"slx.dll") && GlobMatchNoCase(L"d3d12*", L"D3D12Core.dll") && GlobMatchNoCase(L"a?c", L"abc") &&
+          !GlobMatchNoCase(L"a?c", L"ac") && GlobMatchNoCase(L"*", L"x") && !GlobMatchNoCase(L"abc", L"abcd"), "glob matching");
+    CHECK(NameInList(L"nvngx_dlssg.dll", L"libxess*, nvngx* ;dstorage*") && !NameInList(L"game.exe", L"libxess*,nvngx*") &&
+          !NameInList(L"game.exe", L"") && NameInList(L"dstorage.dll", L" dstorage* "), "exclude list parsing");
 
     int out[8];
     int k = LargestModules(m, 6, 16ull << 20, out, 3);
@@ -582,6 +629,33 @@ static void TestTitleSelection() {
     CHECK(RvaHintsFit(0xB06C000, 0xC16250, 0x65F1CF0) && !RvaHintsFit(0x5000000, 0xC16250, 0x65F1CF0) &&
           !RvaHintsFit(0x100000, 0xC16250, 0) && RvaHintsFit(0x65F1CF8, 0xC16250, 0x65F1CF0) && !RvaHintsFit(0x65F1CF4, 0xC16250, 0x65F1CF0),
           "RVA hints must fit SizeOfImage");
+}
+
+// ImageIdentity over a synthetic mapped image.
+struct FakeImg { std::vector<unsigned char> b; };
+static bool FakeRead(void* ctx, uint32_t rva, void* dst, size_t n) {
+    FakeImg* f = static_cast<FakeImg*>(ctx);
+    if (uint64_t(rva) + n > f->b.size()) return false;
+    memcpy(dst, f->b.data() + rva, n); return true;
+}
+static void TestImageIdentity() {
+    FakeImg f; f.b.assign(0x2000, 0);
+    auto w32 = [&](size_t o, uint32_t v) { memcpy(&f.b[o], &v, 4); };
+    w32(0x3C, 0x80); f.b[0x80] = 'P'; f.b[0x81] = 'E';
+    size_t dirs = 0x80 + 24 + 112;
+    w32(dirs + 6 * 8, 0x1000); w32(dirs + 6 * 8 + 4, 28);          // debug dir
+    w32(0x1000 + 12, 2); w32(0x1000 + 16, 64); w32(0x1000 + 20, 0x1100);
+    memcpy(&f.b[0x1100], "RSDS", 4); strcpy(reinterpret_cast<char*>(&f.b[0x1100 + 24]), "D:\\x\\game_scarlett_master.pdb");
+    char out[64];
+    CHECK(ImageIdentity(FakeRead, &f, 0x2000, out, sizeof(out)) == 1 && strcmp(out, "D:\\x\\game_scarlett_master.pdb") == 0, "PDB name from the debug directory (%s)", out);
+    w32(dirs + 6 * 8, 0); w32(dirs, 0x1200); w32(dirs + 4, 40);    // export dir only
+    w32(0x1200 + 12, 0x1300); strcpy(reinterpret_cast<char*>(&f.b[0x1300]), "title.dll");
+    CHECK(ImageIdentity(FakeRead, &f, 0x2000, out, sizeof(out)) == 2 && strcmp(out, "title.dll") == 0, "export name fallback (%s)", out);
+    w32(dirs, 0);
+    CHECK(ImageIdentity(FakeRead, &f, 0x2000, out, sizeof(out)) == 0 && out[0] == 0, "no names: 0");
+    w32(0x3C, 0x5000);
+    CHECK(ImageIdentity(FakeRead, &f, 0x2000, out, sizeof(out)) == 0, "bad e_lfanew: 0, no crash");
+    CHECK(ImageIdentity(FakeRead, &f, 0x2000, out, 0) == 0, "zero capacity: 0");
 }
 
 int main() {
@@ -599,6 +673,7 @@ int main() {
     TestNotch();
     TestHaptics();
     TestTitleSelection();
+    TestImageIdentity();
     if (g_fails) { printf("FAILED: %d checks, %d failed\n", g_checks, g_fails); return 1; }
     printf("ALL PASS: %d checks, 0 failed\n", g_checks);
     return 0;

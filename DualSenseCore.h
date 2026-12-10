@@ -939,6 +939,7 @@ static inline int FindPattern(const BYTE* data, size_t n, const int16_t* pat, in
 struct PeView {
     uint32_t sizeOfImage = 0;
     int      nsec = 0;
+    bool     dll = false; // IMAGE_FILE_DLL
     struct Sec { uint32_t va = 0, vsize = 0, ch = 0; char name[9] = {}; } sec[48];
     bool Exec(uint64_t rva, uint64_t len = 1) const {
         for (int i = 0; i < nsec; ++i)
@@ -962,6 +963,7 @@ static inline bool ParsePe64(const BYTE* h, size_t avail, PeView* pe) {
     uint16_t machine, nsec, optSize, magic;
     memcpy(&machine, nt + 4, 2); memcpy(&nsec, nt + 6, 2); memcpy(&optSize, nt + 20, 2);
     memcpy(&magic, nt + 24, 2);
+    { uint16_t chr; memcpy(&chr, nt + 22, 2); pe->dll = (chr & 0x2000) != 0; }
     if (machine != 0x8664 || magic != 0x20B || optSize < 112) return false;
     memcpy(&pe->sizeOfImage, nt + 24 + 56, 4);
     size_t secOff = size_t(lfanew) + 24 + optSize;
@@ -1012,47 +1014,118 @@ static inline bool PathUnderDir(const wchar_t* path, const wchar_t* dir) {
     return dir[i - 1] == L'\\' || dir[i - 1] == L'/' || path[i] == L'\\' || path[i] == L'/';
 }
 
+// Do the RVA hints fit inside an image of `sizeOfImage` bytes?
+static inline bool RvaHintsFit(uint64_t sizeOfImage, uint64_t applyRva, uint64_t slotRva) {
+    return applyRva < sizeOfImage && (slotRva == 0 || slotRva + 8 <= sizeOfImage);
+}
+
+// Case-insensitive glob over a file name: '*' = any run, '?' = any one char.
+static inline bool GlobMatchNoCase(const wchar_t* pat, const wchar_t* s) {
+    auto low = [](wchar_t c) { return (c >= L'A' && c <= L'Z') ? wchar_t(c - L'A' + L'a') : c; };
+    const wchar_t* star = nullptr; const wchar_t* mark = nullptr;
+    while (*s) {
+        if (*pat == L'*') { star = pat++; mark = s; }
+        else if (*pat == L'?' || (*pat && low(*pat) == low(*s))) { ++pat; ++s; }
+        else if (star) { pat = star + 1; s = ++mark; }
+        else return false;
+    }
+    while (*pat == L'*') ++pat;
+    return *pat == 0;
+}
+
+// Does `name` match any glob in `list` (separated by ',' or ';', blanks trimmed)?
+static inline bool NameInList(const wchar_t* name, const wchar_t* list) {
+    if (!name || !list) return false;
+    wchar_t pat[128];
+    const wchar_t* p = list;
+    while (*p) {
+        while (*p == L' ' || *p == L',' || *p == L';') ++p;
+        size_t n = 0;
+        while (p[n] && p[n] != L',' && p[n] != L';') ++n;
+        size_t e = n; while (e > 0 && p[e - 1] == L' ') --e;
+        if (e > 0 && e < 128) {
+            for (size_t i = 0; i < e; ++i) pat[i] = p[i];
+            pat[e] = 0;
+            if (GlobMatchNoCase(pat, name)) return true;
+        }
+        p += n;
+    }
+    return false;
+}
+
 struct ModuleEntry {
     const wchar_t* name   = L"";  // file name
     uint64_t       base   = 0;
     uint64_t       size   = 0;    // SizeOfImage
     bool           x64    = false; // PE32+ / AMD64 headers parsed
     bool           system = false; // under the Windows directory
+    bool           hasExec   = true;  // has an executable section
+    bool           exe       = false; // not a DLL (IMAGE_FILE_DLL clear)
+    bool           underJaxe = false; // under jaxe.exe's folder (incl. its bin\ subtree)
 };
 
 enum { TITLE_BY_NAME = 1, TITLE_BY_SIZE = 2 };
+enum TitleReject { REJ_NONE = 0, REJ_NOT_X64, REJ_TOO_SMALL, REJ_EXCLUDED, REJ_IMAGESIZE, REJ_HINTS, REJ_NO_EXEC };
 static constexpr uint64_t kTitleMinSize = 64ull << 20;
 
-// Modules the size fallback never picks: jaxe itself, SDL3, our own .asi and
-// system DLLs. (An explicit Module= name may still name them.)
-static inline bool TitleFallbackExcluded(const ModuleEntry& m, const wchar_t* selfName) {
-    return m.system || EqualNoCase(m.name, L"jaxe.exe") || EqualNoCase(m.name, L"SDL3.dll") ||
-           (selfName && *selfName && EqualNoCase(m.name, selfName));
+static inline const char* TitleRejectText(int r) {
+    switch (r) {
+    case REJ_NOT_X64:    return "not an x64 PE";
+    case REJ_TOO_SMALL:  return "under 64 MiB";
+    case REJ_EXCLUDED:   return "excluded (jaxe, SDL3, this .asi, system DLL, under the jaxe folder or in FallbackExclude)";
+    case REJ_IMAGESIZE:  return "refused by ImageSize";
+    case REJ_HINTS:      return "ApplyRva/SlotRva do not fit its SizeOfImage";
+    case REJ_NO_EXEC:    return "no executable section";
+    default:             return "ok";
+    }
 }
 
-// Picks the title: the x64 module named `want` (case-insensitive file name)
-// whose size ImageSize accepts; otherwise the largest x64 module of at least
-// 64 MiB that is not excluded and that ImageSize accepts. Returns its index or
-// -1. *how = TITLE_BY_NAME / TITLE_BY_SIZE; *nameRejected counts modules that
-// had the wanted name but failed the x64 / ImageSize check.
-static inline int SelectTitleModule(const ModuleEntry* m, int n, const wchar_t* want, uint64_t imageSize,
-                                    const wchar_t* selfName, int* how, int* nameRejected) {
+struct TitleRules {
+    const wchar_t* want        = L"";   // [GameHook] Module
+    uint64_t       imageSize   = 0;     // [GameHook] ImageSize
+    const wchar_t* selfName    = L"";   // our own .asi file name
+    const wchar_t* excludeList = L"";   // [GameHook] FallbackExclude
+    uint64_t       applyRva    = 0;     // hints that must fit SizeOfImage (0 = not needed)
+    uint64_t       slotRva     = 0;
+    bool           allowFallback = true; // false while the named module is still preferred
+};
+
+// Why `m` is not an acceptable fallback title (REJ_NONE = acceptable). A
+// fallback must pass every check; the named module is checked more lightly.
+static inline int FallbackReject(const ModuleEntry& m, const TitleRules& r) {
+    if (!m.x64) return REJ_NOT_X64;
+    if (m.size < kTitleMinSize) return REJ_TOO_SMALL;
+    if (m.system || m.underJaxe || EqualNoCase(m.name, L"jaxe.exe") || EqualNoCase(m.name, L"SDL3.dll") ||
+        (r.selfName && *r.selfName && EqualNoCase(m.name, r.selfName)) || NameInList(m.name, r.excludeList))
+        return REJ_EXCLUDED;
+    if (!ImageSizeAccepts(r.imageSize, m.size)) return REJ_IMAGESIZE;
+    if (!RvaHintsFit(m.size, r.applyRva, r.slotRva)) return REJ_HINTS;
+    if (!m.hasExec) return REJ_NO_EXEC;
+    return REJ_NONE;
+}
+
+// Picks the title: the x64 module named r.want (case-insensitive file name,
+// with an executable section, size accepted by ImageSize); else, only when
+// r.allowFallback, the best acceptable fallback: an .exe image over a .dll,
+// then the largest. Returns its index or -1. *how = TITLE_BY_NAME / _SIZE;
+// *nameRejected counts modules that had the wanted name but failed.
+static inline int SelectTitleModule(const ModuleEntry* m, int n, const TitleRules& r, int* how, int* nameRejected) {
     int rejected = 0, best = -1;
-    if (want && *want)
+    if (r.want && *r.want)
         for (int i = 0; i < n; ++i) {
-            if (!EqualNoCase(m[i].name, want)) continue;
-            if (m[i].x64 && ImageSizeAccepts(imageSize, m[i].size)) {
+            if (!EqualNoCase(m[i].name, r.want)) continue;
+            if (m[i].x64 && m[i].hasExec && ImageSizeAccepts(r.imageSize, m[i].size)) {
                 if (how) *how = TITLE_BY_NAME;
                 if (nameRejected) *nameRejected = rejected;
                 return i;
             }
             ++rejected;
         }
-    for (int i = 0; i < n; ++i) {
-        if (!m[i].x64 || m[i].size < kTitleMinSize || TitleFallbackExcluded(m[i], selfName)) continue;
-        if (!ImageSizeAccepts(imageSize, m[i].size)) continue;
-        if (best < 0 || m[i].size > m[best].size) best = i;
-    }
+    if (r.allowFallback)
+        for (int i = 0; i < n; ++i) {
+            if (FallbackReject(m[i], r) != REJ_NONE) continue;
+            if (best < 0 || (m[i].exe && !m[best].exe) || (m[i].exe == m[best].exe && m[i].size > m[best].size)) best = i;
+        }
     if (how) *how = best >= 0 ? TITLE_BY_SIZE : 0;
     if (nameRejected) *nameRejected = rejected;
     return best;
@@ -1072,8 +1145,45 @@ static inline int LargestModules(const ModuleEntry* m, int n, uint64_t minSize, 
     return k;
 }
 
-// Do the RVA hints fit inside an image of `sizeOfImage` bytes?
-static inline bool RvaHintsFit(uint64_t sizeOfImage, uint64_t applyRva, uint64_t slotRva) {
-    return applyRva < sizeOfImage && (slotRva == 0 || slotRva + 8 <= sizeOfImage);
+// Name of an image from its mapped headers, for logging only: the CodeView
+// PDB path from the debug directory (returns 1) or the export directory's DLL
+// name (returns 2); 0 = neither readable. `rd` reads `n` bytes at image RVA
+// `rva` and returns false when they are not readable.
+typedef bool (*ImageReadFn)(void* ctx, uint32_t rva, void* dst, size_t n);
+static inline int ImageIdentity(ImageReadFn rd, void* ctx, uint32_t sizeOfImage, char* out, size_t cap) {
+    if (!cap) return 0;
+    out[0] = 0;
+    uint32_t lfanew = 0;
+    if (!rd(ctx, 0x3C, &lfanew, 4) || lfanew < 0x40 || lfanew > 0x1000) return 0;
+    BYTE sig[4];
+    if (!rd(ctx, lfanew, sig, 4) || sig[0] != 'P' || sig[1] != 'E') return 0;
+    uint32_t dirs = lfanew + 24 + 112, exp[2] = {}, dbg[2] = {};
+    if (!rd(ctx, dirs, exp, 8) || !rd(ctx, dirs + 6 * 8, dbg, 8)) return 0;
+    auto copy = [&](const BYTE* s, size_t n) {
+        size_t k = 0;
+        for (; k < n && s[k] && k + 1 < cap; ++k) out[k] = (s[k] >= 0x20 && s[k] < 0x7F) ? char(s[k]) : '?';
+        out[k] = 0;
+        return k > 0;
+    };
+    if (dbg[0] && dbg[0] < sizeOfImage && dbg[1] >= 28) {
+        uint32_t cnt = dbg[1] / 28; if (cnt > 16) cnt = 16;
+        for (uint32_t i = 0; i < cnt; ++i) {
+            BYTE e[28];
+            if (!rd(ctx, dbg[0] + 28 * i, e, 28)) break;
+            uint32_t type, dsz, raw; memcpy(&type, e + 12, 4); memcpy(&dsz, e + 16, 4); memcpy(&raw, e + 20, 4);
+            if (type != 2 || dsz < 25 || !raw || raw >= sizeOfImage) continue;
+            BYTE buf[300]; size_t n = dsz < sizeof(buf) ? dsz : sizeof(buf);
+            if (!rd(ctx, raw, buf, n) || memcmp(buf, "RSDS", 4) != 0) continue;
+            if (copy(buf + 24, n - 24)) return 1;
+        }
+    }
+    if (exp[0] && exp[0] < sizeOfImage && exp[1] >= 40) {
+        BYTE ed[40]; uint32_t nameRva;
+        if (rd(ctx, exp[0], ed, 40)) {
+            memcpy(&nameRva, ed + 12, 4);
+            BYTE buf[128];
+            if (nameRva && nameRva < sizeOfImage && rd(ctx, nameRva, buf, sizeof(buf)) && copy(buf, sizeof(buf))) return 2;
+        }
+    }
+    return 0;
 }
-

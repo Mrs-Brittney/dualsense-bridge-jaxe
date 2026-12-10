@@ -180,6 +180,9 @@ struct GameHookConfig {
     uint64_t applyRva     = 0xC16250;   // ApplyRva (hint, GTA6 Xbox 1.0.2.1)
     uint64_t slotRva      = 0x65F1CF0;  // SlotRva (hint)
     uint64_t imageSize    = 0;          // ImageSize: 0 = no check; page-aligned = exact SizeOfImage; else upper bound
+    int      preferNameSec = 20;        // PreferNameSec: only the named module counts for this long, then fallbacks
+    int      listModules  = 0;          // ListModules: log every loaded module (default 1 with TitleHook / LogEffects)
+    wchar_t  fallbackExclude[512] = L"libxess*,amd_fidelityfx*,nvngx*,sl.*,dstorage*,d3d12*"; // FallbackExclude: file-name globs
     wchar_t  module[128]  = L"game_scarlett_master.exe"; // Module: file name of the title module (case-insensitive)
     char     sig[512]     = "";         // ApplySignature: byte pattern, "48 8B ?? ..." (empty = hints only)
     bool Wanted() const { return triggers || lightbar || logEffects; }
@@ -216,6 +219,9 @@ static void LoadGameHookConfig() {
     g_gh.slotRva     = ReadIniU64(S, L"SlotRva",   d.slotRva);
     g_gh.imageSize   = ReadIniU64(S, L"ImageSize", d.imageSize);
     if (g_iniFound) GetPrivateProfileStringW(S, L"Module", d.module, g_gh.module, 128, g_iniPath);
+    if (g_iniFound) GetPrivateProfileStringW(S, L"FallbackExclude", d.fallbackExclude, g_gh.fallbackExclude, 512, g_iniPath);
+    g_gh.preferNameSec = ReadIniInt(S, L"PreferNameSec", d.preferNameSec, 0, 600);
+    g_gh.listModules   = ReadIniInt(S, L"ListModules", (g_gh.titleHook || g_gh.logEffects) ? 1 : 0, 0, 1);
     wchar_t buf[512] = L"";
     if (g_iniFound) GetPrivateProfileStringW(S, L"ApplySignature", L"", buf, 512, g_iniPath);
     for (int i = 0; i < 511; ++i) { g_gh.sig[i] = char(buf[i] < 128 ? buf[i] : '!'); if (!buf[i]) break; }
@@ -228,11 +234,11 @@ static void LoadGameHookConfig() {
     g_outOpt.game.playerLeds = BYTE(g_gh.playerLeds);
     g_ghLoaded.store(true, std::memory_order_release);
     LogMsg("Config: GameHook Triggers=%d Lightbar=%d PlayerLeds=0x%02X Sdl=%d TitleHook=%d LogEffects=%d Layout=%s "
-           "ChainJaxeHook=%d UseRvaHints=%d ApplyRva=0x%llX SlotRva=0x%llX Module=%ls ImageSize=0x%llX Signature=%s ExclusiveOutput=%d",
+           "ChainJaxeHook=%d UseRvaHints=%d ApplyRva=0x%llX SlotRva=0x%llX Module=%ls ImageSize=0x%llX PreferNameSec=%d ListModules=%d FallbackExclude=%ls Signature=%s ExclusiveOutput=%d",
            g_gh.triggers, g_gh.lightbar, g_gh.playerLeds, g_gh.sdl, g_gh.titleHook, g_gh.logEffects,
            g_gh.layout == GFX_LAYOUT_FLOATS ? "floats" : "bytes", g_gh.chainJaxe, g_gh.useRvaHints,
            (unsigned long long)g_gh.applyRva, (unsigned long long)g_gh.slotRva, g_gh.module, (unsigned long long)g_gh.imageSize,
-           g_gh.sig[0] ? "set" : "none", g_exclusiveOutput.load());
+           g_gh.preferNameSec, g_gh.listModules, g_gh.fallbackExclude, g_gh.sig[0] ? "set" : "none", g_exclusiveOutput.load());
 }
 
 static void LoadBridgeConfig() {
@@ -841,8 +847,10 @@ static bool InLoaderModule(uintptr_t p, wchar_t* name, DWORD cch) {
 
 // Finding the title. jaxe maps it with LoadLibraryExW, so it is a loader
 // module: list the modules with a toolhelp snapshot (kernel32, no psapi) and
-// let SelectTitleModule pick ([GameHook] Module by name, else the largest x64
-// module >= 64 MiB that is not jaxe.exe, SDL3, our .asi or a system DLL).
+// let SelectTitleModule pick ([GameHook] Module by name; after PreferNameSec,
+// an acceptable fallback: x64, executable section, hints fit, not jaxe/SDL3/
+// this .asi/system/under the jaxe folder/in FallbackExclude; .exe over .dll,
+// then the largest). Last, a memory scan for images outside the loader list.
 struct ModuleList {
     ModuleEntry e[512];
     wchar_t     name[512][MAX_PATH];
@@ -851,6 +859,23 @@ struct ModuleList {
 };
 static ModuleList g_mods; // GameHookThread / HapticsThread, one at a time (g_modsLock)
 static SRWLOCK    g_modsLock = SRWLOCK_INIT;
+static wchar_t    g_jaxeRoots[2][MAX_PATH];
+static int        g_jaxeRootCount = 0;
+
+// jaxe's folder: the directory of the host exe, and its bin\ subtree.
+static void InitJaxeRoots() {
+    if (g_jaxeRootCount) return;
+    wchar_t exe[MAX_PATH] = L"";
+    DWORD len = GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    if (!len || len >= MAX_PATH) return;
+    wchar_t* slash = nullptr;
+    for (wchar_t* c = exe; *c; ++c) if (*c == L'\\' || *c == L'/') slash = c;
+    if (!slash) return;
+    *slash = 0;
+    wcsncpy_s(g_jaxeRoots[0], exe, _TRUNCATE);
+    swprintf(g_jaxeRoots[1], MAX_PATH, L"%ls\\bin", exe);
+    g_jaxeRootCount = 2;
+}
 
 static bool HeaderReadable(uintptr_t p) {
     MEMORY_BASIC_INFORMATION mbi{};
@@ -859,8 +884,14 @@ static bool HeaderReadable(uintptr_t p) {
            uintptr_t(mbi.BaseAddress) + mbi.RegionSize >= p + 0x1000;
 }
 
+static bool PeHasExecSection(const PeView& v) {
+    for (int i = 0; i < v.nsec; ++i) if (v.sec[i].ch & 0x20000000u) return true;
+    return false;
+}
+
 static bool SnapshotModules(ModuleList* L) {
     L->n = 0;
+    InitJaxeRoots();
     HANDLE snap = INVALID_HANDLE_VALUE;
     for (int tries = 0; tries < 5 && snap == INVALID_HANDLE_VALUE; ++tries) {
         snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, GetCurrentProcessId());
@@ -880,8 +911,11 @@ static bool SnapshotModules(ModuleList* L) {
         m.base = uint64_t(uintptr_t(me.modBaseAddr));
         m.size = me.modBaseSize;
         m.system = PathUnderDir(L->path[i], winDir);
+        for (int r = 0; r < g_jaxeRootCount; ++r) if (PathUnderDir(L->path[i], g_jaxeRoots[r])) m.underJaxe = true;
         PeView v;
-        if (HeaderReadable(uintptr_t(me.modBaseAddr)) && ParsePe64(me.modBaseAddr, 0x1000, &v)) { m.x64 = true; m.size = v.sizeOfImage; }
+        if (HeaderReadable(uintptr_t(me.modBaseAddr)) && ParsePe64(me.modBaseAddr, 0x1000, &v)) {
+            m.x64 = true; m.size = v.sizeOfImage; m.exe = !v.dll; m.hasExec = PeHasExecSection(v);
+        }
     }
     CloseHandle(snap);
     return true;
@@ -911,22 +945,50 @@ static void FormatBigModules(const ModuleList& L, char* out, size_t cap) {
     if (!k) snprintf(out, cap, "none");
 }
 
-// Logs the module list with a prefix ("not found yet (30 s)", ...).
-static void LogTitleSearchStatus(const char* what) {
+// [GameHook] ListModules: every loaded module (name, full path, base, SizeOfImage).
+static void LogModuleListLocked(const ModuleList& L, const char* why) {
+    LogMsg("GameHook: module list (%s), %d modules:", why, L.n);
+    for (int i = 0; i < L.n; ++i)
+        LogMsg("GameHook:   module %ls  path=%ls  base=0x%llX  SizeOfImage=0x%llX", L.name[i], L.path[i],
+               (unsigned long long)L.e[i].base, (unsigned long long)L.e[i].size);
+}
+
+// Status for "not found yet" / timeout: the 8 biggest modules, plus the full
+// list with ListModules=1 (the periodic full lists stop after 10 per session).
+static void LogTitleSearchStatus(const char* what, bool timeout) {
     static char list[2048];
+    static int fullLists = 0;
     AcquireSRWLockExclusive(&g_modsLock);
     bool ok = SnapshotModules(&g_mods);
     DWORD err = ok ? 0 : GetLastError();
     if (ok) FormatBigModules(g_mods, list, sizeof(list));
     int n = g_mods.n;
+    if (ok) {
+        LogMsg("GameHook: title module %s; %d modules loaded, over 16 MiB: %s", what, n, list);
+        if (g_gh.listModules && (timeout || fullLists < 10)) { ++fullLists; LogModuleListLocked(g_mods, timeout ? "at timeout" : "periodic"); }
+    } else {
+        LogMsg("GameHook: title module %s; module snapshot failed (err=%lu)", what, err);
+    }
     ReleaseSRWLockExclusive(&g_modsLock);
-    if (ok) LogMsg("GameHook: title module %s; %d modules loaded, over 16 MiB: %s", what, n, list);
-    else    LogMsg("GameHook: title module %s; module snapshot failed (err=%lu)", what, err);
 }
 
-// Last fallback: a committed allocation that starts with an x64 PE of at least
-// 64 MiB that ImageSize accepts (loader module or not). Count of candidates.
-static int ScanMemoryForTitle(uintptr_t* base, PeView* pe) {
+static bool ImgRead(void* ctx, uint32_t rva, void* dst, size_t n) {
+    SIZE_T got = 0;
+    return ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(uintptr_t(ctx) + rva), dst, n, &got) && got == n;
+}
+
+// Log-once helper keyed by an address (or address ^ tag).
+static bool FirstTime(uintptr_t key) {
+    static uintptr_t seen[256]; static int cnt = 0;
+    for (int i = 0; i < cnt; ++i) if (seen[i] == key) return false;
+    if (cnt < 256) seen[cnt++] = key;
+    return true;
+}
+
+// Last fallback: committed image allocations that are not in the loader list
+// (a manually mapped title would be one): x64 PE, >= 64 MiB, ImageSize and the
+// hints fit, executable section. Each is logged once with a name if readable.
+static int ScanMemoryForTitle(const uint64_t* loaderBases, int nBases, const TitleRules& r, uintptr_t* base, PeView* pe, bool diag) {
     int found = 0;
     uintptr_t a = 0x10000;
     MEMORY_BASIC_INFORMATION mbi{};
@@ -935,21 +997,20 @@ static int ScanMemoryForTitle(uintptr_t* base, PeView* pe) {
         if (next <= a) break;
         if (mbi.State == MEM_COMMIT && mbi.BaseAddress == mbi.AllocationBase && mbi.RegionSize >= 0x1000 &&
             !(mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) && (mbi.Protect & 0xFF) != PAGE_EXECUTE) {
+            bool inList = false;
+            for (int i = 0; i < nBases; ++i) if (loaderBases[i] == rb) { inList = true; break; }
             const BYTE* h = reinterpret_cast<const BYTE*>(rb);
             PeView v;
-            wchar_t mod[MAX_PATH] = L"";
-            if (h[0] == 'M' && h[1] == 'Z' && ParsePe64(h, 0x1000, &v) && v.sizeOfImage >= kTitleMinSize &&
-                ImageSizeAccepts(g_gh.imageSize, v.sizeOfImage)) {
-                ModuleEntry me; me.name = L"";
-                if (InLoaderModule(rb, mod, MAX_PATH)) {
-                    wchar_t winDir[MAX_PATH] = L"";
-                    GetSystemWindowsDirectoryW(winDir, MAX_PATH);
-                    me.name = PathFileName(mod); me.system = PathUnderDir(mod, winDir);
+            if (!inList && h[0] == 'M' && h[1] == 'Z' && ParsePe64(h, 0x1000, &v) && v.sizeOfImage >= kTitleMinSize &&
+                ImageSizeAccepts(r.imageSize, v.sizeOfImage) && RvaHintsFit(v.sizeOfImage, r.applyRva, r.slotRva) && PeHasExecSection(v)) {
+                if (diag && FirstTime(rb ^ 0x5CA9)) {
+                    char nm[260] = "";
+                    int k = ImageIdentity(ImgRead, reinterpret_cast<void*>(rb), v.sizeOfImage, nm, sizeof(nm));
+                    LogMsg("GameHook: PE image outside the loader list at 0x%llX SizeOfImage 0x%X (%s%s%s)", (unsigned long long)rb,
+                           v.sizeOfImage, v.dll ? "dll" : "exe", k ? (k == 1 ? ", pdb " : ", export ") : "", k ? nm : "");
                 }
-                if (!TitleFallbackExcluded(me, SelfModuleName())) {
-                    if (found == 0) { *base = rb; *pe = v; }
-                    ++found;
-                }
+                if (found == 0) { *base = rb; *pe = v; }
+                ++found;
             }
         }
         a = next;
@@ -957,22 +1018,56 @@ static int ScanMemoryForTitle(uintptr_t* base, PeView* pe) {
     return found;
 }
 
+struct TitleSearch {
+    bool allowFallback = true;  // false while the named module is still preferred
+    bool hintsNeeded   = false; // fallbacks must fit ApplyRva/SlotRva
+    bool diag          = false; // GameHookThread: module list, diff and skip logs
+};
+
 // Finds the title image. Returns the number of candidates (only 1 is usable);
 // the first goes to *base / *pe, its path (if a module) to `path`, and how it
 // was found to *how (TITLE_BY_NAME, TITLE_BY_SIZE, 3 = memory scan).
-static int FindTitleImage(uintptr_t* base, PeView* pe, wchar_t* path = nullptr, int* how = nullptr) {
+static int FindTitleImage(uintptr_t* base, PeView* pe, wchar_t* path = nullptr, int* how = nullptr, const TitleSearch* tsIn = nullptr) {
+    TitleSearch ts; if (tsIn) ts = *tsIn;
+    TitleRules r;
+    r.want = g_gh.module; r.imageSize = g_gh.imageSize; r.selfName = SelfModuleName(); r.excludeList = g_gh.fallbackExclude;
+    r.allowFallback = ts.allowFallback;
+    if (ts.hintsNeeded) { r.applyRva = g_gh.sig[0] ? 0 : g_gh.applyRva; r.slotRva = g_gh.slotRva; }
+    static uint64_t prev[512]; static int prevN = 0; static bool listed = false;
+    uint64_t bases[512]; int nBases = 0;
     int sel = -1, h = 0, rejected = 0;
     uintptr_t b = 0;
     wchar_t p[MAX_PATH] = L"";
     AcquireSRWLockExclusive(&g_modsLock);
     if (SnapshotModules(&g_mods)) {
-        sel = SelectTitleModule(g_mods.e, g_mods.n, g_gh.module, g_gh.imageSize, SelfModuleName(), &h, &rejected);
+        if (ts.diag && g_gh.listModules) {
+            if (!listed) { LogModuleListLocked(g_mods, "first look"); listed = true; }
+            else for (int i = 0; i < g_mods.n; ++i) {
+                bool old = false;
+                for (int k = 0; k < prevN; ++k) if (prev[k] == g_mods.e[i].base) { old = true; break; }
+                if (!old) LogMsg("GameHook: new module %ls  path=%ls  base=0x%llX  SizeOfImage=0x%llX", g_mods.name[i], g_mods.path[i],
+                                 (unsigned long long)g_mods.e[i].base, (unsigned long long)g_mods.e[i].size);
+            }
+            prevN = g_mods.n;
+            for (int i = 0; i < g_mods.n; ++i) prev[i] = g_mods.e[i].base;
+        }
+        if (ts.diag) {
+            TitleRules full = r; full.allowFallback = true; // the reason a big module is not a candidate
+            for (int i = 0; i < g_mods.n; ++i) {
+                int why = FallbackReject(g_mods.e[i], full);
+                if (why != REJ_NONE && why != REJ_TOO_SMALL && why != REJ_NOT_X64 && !EqualNoCase(g_mods.name[i], g_gh.module) && FirstTime(uintptr_t(g_mods.e[i].base)))
+                    LogMsg("GameHook: skipping %ls at 0x%llX SizeOfImage 0x%llX as a fallback title: %s", g_mods.name[i],
+                           (unsigned long long)g_mods.e[i].base, (unsigned long long)g_mods.e[i].size, TitleRejectText(why));
+            }
+        }
+        sel = SelectTitleModule(g_mods.e, g_mods.n, r, &h, &rejected);
         if (sel >= 0) { b = uintptr_t(g_mods.e[sel].base); wcsncpy_s(p, g_mods.path[sel], _TRUNCATE); }
+        for (int i = 0; i < g_mods.n; ++i) bases[nBases++] = g_mods.e[i].base;
     }
     ReleaseSRWLockExclusive(&g_modsLock);
     static bool rejLogged = false;
     if (rejected && !rejLogged) {
-        LogMsg("GameHook: %d module(s) named %ls skipped (not x64, or SizeOfImage refused by ImageSize=0x%llX)",
+        LogMsg("GameHook: %d module(s) named %ls skipped (not x64, no code section, or SizeOfImage refused by ImageSize=0x%llX)",
                rejected, g_gh.module, (unsigned long long)g_gh.imageSize);
         rejLogged = true;
     }
@@ -982,7 +1077,12 @@ static int FindTitleImage(uintptr_t* base, PeView* pe, wchar_t* path = nullptr, 
         if (how) *how = h;
         return 1;
     }
-    int n = ScanMemoryForTitle(base, pe);
+    if (!ts.allowFallback) return 0;
+    static uint64_t lastScan = 0;
+    uint64_t now = NowMs();
+    if (ts.diag && lastScan && now - lastScan < 5000) return 0; // the sweep is not free: every 5 s
+    lastScan = now;
+    int n = ScanMemoryForTitle(bases, nBases, r, base, pe, ts.diag);
     if (n && path) path[0] = 0;
     if (n && how) *how = 3;
     return n;
@@ -1031,61 +1131,77 @@ static int ScanDataForPointer(uintptr_t base, const PeView& pe, uintptr_t fn, ui
     return total;
 }
 
-static bool InstallTitleHook() {
+// 0 = title not found (keep searching), 1 = finished (hooked, or a definite
+// failure that was logged), 2 = title found but its slot does not hold the
+// apply pointer yet (retry every 1 s; slotElapsedMs is the time since the first
+// such try, and 60 s ends it).
+enum { HOOK_SEARCH = 0, HOOK_DONE = 1, HOOK_RETRY_SLOT = 2 };
+static int InstallTitleHook(bool allowFallback, uint64_t slotElapsedMs) {
     uintptr_t base = 0; PeView pe;
     wchar_t path[MAX_PATH] = L""; int how = 0;
-    int images = FindTitleImage(&base, &pe, path, &how);
-    if (images == 0) return false; // not mapped yet; the caller retries and logs status every 30 s
+    TitleSearch ts; ts.allowFallback = allowFallback; ts.hintsNeeded = g_gh.useRvaHints != 0; ts.diag = true;
+    int images = FindTitleImage(&base, &pe, path, &how, &ts);
+    if (images == 0) return HOOK_SEARCH; // the caller retries and logs status every 30 s
     if (images > 1) {
         static bool logged = false;
         if (!logged) LogMsg("GameHook: %d title-image candidates in memory; set [GameHook] Module (or ImageSize) to pick one", images);
         logged = true;
-        return false;
+        return HOOK_SEARCH;
     }
     g_imgBase = base; g_imgEnd = base + pe.sizeOfImage; g_pe = pe;
-    LogMsg("GameHook: title module found (%s): %ls at 0x%llX SizeOfImage 0x%X, %d sections",
-           how == TITLE_BY_NAME ? "Module name" : (how == TITLE_BY_SIZE ? "largest x64 module" : "memory scan"),
-           path[0] ? path : L"(not a loader module)", (unsigned long long)base, pe.sizeOfImage, pe.nsec);
+    static uintptr_t foundLogged = 0;
+    if (foundLogged != base) {
+        foundLogged = base;
+        LogMsg("GameHook: title module found (%s): %ls at 0x%llX SizeOfImage 0x%X, %d sections",
+               how == TITLE_BY_NAME ? "Module name" : (how == TITLE_BY_SIZE ? "fallback: best acceptable module" : "memory scan"),
+               path[0] ? path : L"(not a loader module)", (unsigned long long)base, pe.sizeOfImage, pe.nsec);
+    }
 
     uintptr_t fn = 0;
     if (g_gh.sig[0]) {
         static int16_t pat[256];
         int patLen = ParsePattern(g_gh.sig, pat, 256);
-        if (patLen < 8) { LogMsg("GameHook: ApplySignature unusable (%d bytes; need >= 8)", patLen); return true; }
+        if (patLen < 8) { LogMsg("GameHook: ApplySignature unusable (%d bytes; need >= 8)", patLen); return HOOK_DONE; }
         uintptr_t hit = 0;
         int n = ScanExecForSignature(base, pe, pat, patLen, &hit);
-        if (n != 1) { LogMsg("GameHook: ApplySignature matched %d times (need exactly 1); not hooking", n); return true; }
+        if (n != 1) { LogMsg("GameHook: ApplySignature matched %d times (need exactly 1); not hooking", n); return HOOK_DONE; }
         fn = hit + intptr_t(g_gh.sigOffset);
         LogMsg("GameHook: signature hit at RVA 0x%llX (apply RVA 0x%llX)", (unsigned long long)(hit - base), (unsigned long long)(fn - base));
     } else if (g_gh.useRvaHints) {
         if (!RvaHintsFit(pe.sizeOfImage, g_gh.applyRva, g_gh.slotRva)) {
             LogMsg("GameHook: ApplyRva 0x%llX / SlotRva 0x%llX do not fit SizeOfImage 0x%X (another exe build?); not hooking",
                    (unsigned long long)g_gh.applyRva, (unsigned long long)g_gh.slotRva, pe.sizeOfImage);
-            return true;
+            return HOOK_DONE;
         }
         fn = base + uintptr_t(g_gh.applyRva);
-        LogMsg("GameHook: no signature; using the ApplyRva hint 0x%llX", (unsigned long long)g_gh.applyRva);
+        static uintptr_t hintLogged = 0;
+        if (hintLogged != base) { hintLogged = base; LogMsg("GameHook: no signature; using the ApplyRva hint 0x%llX", (unsigned long long)g_gh.applyRva); }
     } else {
         LogMsg("GameHook: no ApplySignature and UseRvaHints=0; not hooking");
-        return true;
+        return HOOK_DONE;
     }
-    if (!InImageExec(fn)) { LogMsg("GameHook: apply 0x%llX is not code in the image; not hooking", (unsigned long long)fn); return true; }
+    if (!InImageExec(fn)) { LogMsg("GameHook: apply 0x%llX is not code in the image; not hooking", (unsigned long long)fn); return HOOK_DONE; }
 
     uintptr_t slot = 0;
     if (g_gh.useRvaHints && g_gh.slotRva) {
         if (!RvaHintsFit(pe.sizeOfImage, 0, g_gh.slotRva)) {
             LogMsg("GameHook: SlotRva 0x%llX does not fit SizeOfImage 0x%X; not hooking", (unsigned long long)g_gh.slotRva, pe.sizeOfImage);
-            return true;
+            return HOOK_DONE;
         }
         slot = base + uintptr_t(g_gh.slotRva);
     } else {
         int n = ScanDataForPointer(base, pe, fn, &slot);
-        if (n != 1) { LogMsg("GameHook: %d data slots hold the apply pointer (need exactly 1); not hooking", n); return true; }
+        if (n != 1) { LogMsg("GameHook: %d data slots hold the apply pointer (need exactly 1); not hooking", n); return HOOK_DONE; }
     }
     ReadableCache rc;
     if (!InImageData(slot, 8) || !rc.Check(reinterpret_cast<void*>(slot), 8)) {
-        LogMsg("GameHook: slot RVA 0x%llX is not readable data in the image; not hooking", (unsigned long long)(slot - base));
-        return true;
+        if (slotElapsedMs < 60000) {
+            static uintptr_t unreadLogged = 0;
+            if (unreadLogged != slot) { unreadLogged = slot; LogMsg("GameHook: slot RVA 0x%llX is not readable data in the image (yet); retrying every 1 s for up to 60 s", (unsigned long long)(slot - base)); }
+            return HOOK_RETRY_SLOT;
+        }
+        LogMsg("GameHook: slot RVA 0x%llX is still not readable data in the image after 60 s; not hooking", (unsigned long long)(slot - base));
+        return HOOK_DONE;
     }
     uintptr_t cur = *reinterpret_cast<const volatile uintptr_t*>(slot);
     if (cur != fn) {
@@ -1093,18 +1209,33 @@ static bool InstallTitleHook() {
         // Code in another loader module (jaxe's own hook). The title itself is a
         // loader module too, so a pointer inside it does not count.
         bool jaxeOwned = !(cur >= g_imgBase && cur < g_imgEnd) && InLoaderModule(cur, mod, MAX_PATH);
+        if (!jaxeOwned) {
+            // Nothing recognisable yet (the vtable may be filled in later): look again every second.
+            if (slotElapsedMs >= 60000) {
+                LogMsg("GameHook: slot RVA 0x%llX still holds 0x%llX, not the apply method 0x%llX, after 60 s; not hooking",
+                       (unsigned long long)(slot - base), (unsigned long long)cur, (unsigned long long)fn);
+                return HOOK_DONE;
+            }
+            static uintptr_t retryLogged = 0;
+            if (retryLogged != slot) {
+                retryLogged = slot;
+                LogMsg("GameHook: slot RVA 0x%llX holds 0x%llX, not the apply method 0x%llX (yet); retrying every 1 s for up to 60 s",
+                       (unsigned long long)(slot - base), (unsigned long long)cur, (unsigned long long)fn);
+            }
+            return HOOK_RETRY_SLOT;
+        }
         if (!(jaxeOwned && g_gh.chainJaxe)) {
             LogMsg("GameHook: slot holds 0x%llX, not the apply method 0x%llX%s%ls; not hooking%s",
                    (unsigned long long)cur, (unsigned long long)fn, jaxeOwned ? " (code in " : "", jaxeOwned ? mod : L"",
                    jaxeOwned ? "). JAXE_DS_TRIGGERS=1 swaps this slot itself: unset it, or set [GameHook] ChainJaxeHook=1" : "");
-            return true;
+            return HOOK_DONE;
         }
         LogMsg("GameHook: slot already redirected into %ls; chaining (ChainJaxeHook=1)", mod);
     }
     DWORD oldProt = 0;
     if (!VirtualProtect(reinterpret_cast<void*>(slot), 8, PAGE_READWRITE, &oldProt)) {
         LogMsg("GameHook: VirtualProtect failed (err=%lu); not hooking", GetLastError());
-        return true;
+        return HOOK_DONE;
     }
     g_origApply.store(reinterpret_cast<PFN_TitleApply>(cur), std::memory_order_release);
     void* prev = InterlockedCompareExchangePointer(reinterpret_cast<void* volatile*>(slot),
@@ -1112,13 +1243,13 @@ static bool InstallTitleHook() {
     DWORD tmp = 0;
     VirtualProtect(reinterpret_cast<void*>(slot), 8, oldProt, &tmp);
     if (prev != reinterpret_cast<void*>(cur)) {
-        LogMsg("GameHook: slot changed while hooking; not hooking");
-        return true;
+        LogMsg("GameHook: slot changed while hooking; retrying");
+        return HOOK_RETRY_SLOT;
     }
     g_applySlot = reinterpret_cast<void* volatile*>(slot);
     g_titleHooked.store(true, std::memory_order_release);
     LogMsg("GameHook: title pad-apply hooked (slot RVA 0x%llX, original 0x%llX)", (unsigned long long)(slot - base), (unsigned long long)cur);
-    return true;
+    return HOOK_DONE;
 }
 
 // FreeLibrary only (not process exit): put the original pointer back.
@@ -1151,25 +1282,28 @@ static void LogCoexistence() {
 static DWORD WINAPI GameHookThread(LPVOID) {
     uint64_t start = NowMs();
     bool coexLogged = false, done = !(g_gh.titleHook && g_gh.Wanted()), lostLogged = false;
-    uint64_t nextStatus = start + 30000;
+    uint64_t nextStatus = start + 30000, slotSince = 0;
     if (!done)
-        LogMsg("GameHook: looking for the title module (Module=%ls, ImageSize=%s0x%llX, timeout %d s)", g_gh.module,
+        LogMsg("GameHook: looking for the title module (Module=%ls, ImageSize=%s0x%llX, fallback after %d s, timeout %d s)", g_gh.module,
                g_gh.imageSize == 0 ? "any " : ((g_gh.imageSize & 0xFFF) ? "<= " : "== "),
-               (unsigned long long)g_gh.imageSize, g_gh.scanTimeout);
+               (unsigned long long)g_gh.imageSize, g_gh.preferNameSec, g_gh.scanTimeout);
     while (g_running.load()) {
         uint64_t now = NowMs();
         if (!coexLogged && now - start >= 15000) { LogCoexistence(); coexLogged = true; }
         if (!done) {
-            if (InstallTitleHook()) done = true;
+            bool allowFallback = now - start >= uint64_t(g_gh.preferNameSec) * 1000;
+            int r = InstallTitleHook(allowFallback, slotSince ? now - slotSince : 0);
+            if (r == HOOK_DONE) done = true;
+            else if (r == HOOK_RETRY_SLOT) { if (!slotSince) slotSince = now; }
             else if (now - start >= uint64_t(g_gh.scanTimeout) * 1000) {
                 char what[96];
                 snprintf(what, sizeof(what), "not found in %d s, giving up (title effects off, rumble-derived output continues)", g_gh.scanTimeout);
-                LogTitleSearchStatus(what);
+                LogTitleSearchStatus(what, true);
                 done = true;
             } else if (now >= nextStatus) {
                 char what[64];
                 snprintf(what, sizeof(what), "not found yet (%llu s)", (unsigned long long)((now - start) / 1000));
-                LogTitleSearchStatus(what);
+                LogTitleSearchStatus(what, false);
                 nextStatus += 30000;
             }
         }
@@ -1178,7 +1312,7 @@ static DWORD WINAPI GameHookThread(LPVOID) {
             lostLogged = true;
         }
         if (done && coexLogged && (!g_titleHooked.load() || lostLogged)) break;
-        Sleep(done ? 2000 : 500);
+        Sleep(done ? 2000 : (slotSince ? 1000 : 500));
     }
     return 0;
 }
