@@ -42,24 +42,65 @@ static void TestLegacyUsbIdentical() {
     printf("legacy USB sweep: 131072 reports (65536 L/R pairs x reset on/off) compared, %d differ\n", mism);
 }
 
-// 1b) Bluetooth (refactor only): identical to 2aa0e73 too.
-static void TestLegacyBtIdentical() {
-    int mism = 0;
-    for (int reset = 0; reset < 2; ++reset)
-        for (int l = 0; l < 256; ++l)
-            for (int r = 0; r < 256; ++r) {
-                golden::g_isBluetooth = true;
-                golden::SendDualSenseOutputLocked(BYTE(l), BYTE(r), reset != 0);
-                BYTE rep[DS_MAX_REPORT_LEN];
-                uint32_t n = BuildLegacyReport(rep, true, BYTE(l), BYTE(r), reset != 0);
-                if (Bytes(rep, n) != golden::g_lastWrite) ++mism;
-            }
-    CHECK(mism == 0, "legacy BT: %d differ", mism);
+// 1b) Bluetooth framing against the public layout (Linux hid-playstation.c
+// struct dualsense_output_report_bt; SDL_hidapi_ps5.c): exact bytes, with the
+// CRC computed independently (python3 zlib.crc32(b"\xa2" + report[:74])).
+static const BYTE kBtResetSeq0[78] = {
+    0x31, 0x00, 0x10, 0x0F, 0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05, 0x82, 0x62, 0xAF };
+// L=200 R=230, sequence 5: R2 0x02 burst force 185, L2 0x01 brake 112, lightbar 230/25/140.
+static const BYTE kBtHeavySeq5[78] = {
+    0x31, 0x50, 0x10, 0x0F, 0x14, 0xE6, 0xC8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x20, 0x90,
+    0xB9, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x22, 0x70, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x02, 0x00, 0x04, 0xE6,
+    0x19, 0x8C, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0B, 0x24, 0x97, 0x2F };
+
+static uint32_t RefCrc32(const BYTE* p, size_t n, uint32_t crc = 0xFFFFFFFFu) { // plain reflected CRC-32
+    for (size_t i = 0; i < n; ++i) { crc ^= p[i]; for (int b = 0; b < 8; ++b) crc = (crc & 1) ? (crc >> 1) ^ 0xEDB88320u : crc >> 1; }
+    return crc;
 }
+
+static void TestBluetoothFraming() {
+    BYTE rep[DS_MAX_REPORT_LEN];
+    uint32_t n = BuildLegacyReport(rep, true, 0, 0, true, 0);
+    CHECK(n == 78 && memcmp(rep, kBtResetSeq0, 78) == 0, "BT reset report (seq 0) bytes");
+    n = BuildLegacyReport(rep, true, 200, 230, false, 5);
+    CHECK(n == 78 && memcmp(rep, kBtHeavySeq5, 78) == 0, "BT heavy report (seq 5) bytes");
+    // CRC seed: 0xA2 then bytes 0..73, standard CRC-32 (check value "123456789" -> CBF43926).
+    const BYTE a2 = 0xA2;
+    uint32_t ref = ~RefCrc32(rep, 74, RefCrc32(&a2, 1));
+    uint32_t got; memcpy(&got, rep + 74, 4);
+    CHECK(ref == got, "BT CRC seeded with 0xA2 over bytes 0..73");
+    const BYTE nine[] = { '1','2','3','4','5','6','7','8','9' };
+    CHECK(~RefCrc32(nine, 9) == 0xCBF43926u, "reference CRC-32 check value");
+    // Every L/R: the BT common block (bytes 3..49) equals the USB one (bytes 1..47),
+    // the header is 0x31 / seq<<4 / 0x10, bytes 50..73 stay zero, and the CRC is valid.
+    int bad = 0;
+    for (int l = 0; l < 256; ++l)
+        for (int r = 0; r < 256; ++r) {
+            BYTE u[DS_MAX_REPORT_LEN], b[DS_MAX_REPORT_LEN];
+            bool reset = (l == 0 && r == 0);
+            BYTE seq = BYTE((l + r) & 0x0F);
+            BuildLegacyReport(u, false, BYTE(l), BYTE(r), reset);
+            BuildLegacyReport(b, true, BYTE(l), BYTE(r), reset, seq);
+            bool ok = b[0] == 0x31 && b[1] == BYTE(seq << 4) && b[2] == 0x10 && memcmp(b + 3, u + 1, 47) == 0;
+            for (int k = 50; k < 74; ++k) ok = ok && b[k] == 0;
+            uint32_t c; memcpy(&c, b + 74, 4);
+            ok = ok && c == ~RefCrc32(b, 74, RefCrc32(&a2, 1));
+            if (!ok) ++bad;
+        }
+    CHECK(bad == 0, "BT framing over all L/R: %d bad", bad);
+    printf("bluetooth framing: exact-byte vectors + 65536 L/R structural checks, %d bad\n", bad);
+}
+
 
 int main() {
     TestLegacyUsbIdentical();
-    TestLegacyBtIdentical();
+    TestBluetoothFraming();
     if (g_fails) { printf("FAILED: %d checks, %d failed\n", g_checks, g_fails); return 1; }
     printf("ALL PASS: %d checks, 0 failed\n", g_checks);
     return 0;

@@ -21,6 +21,7 @@ constexpr USHORT DS_PID_EDGE     = 0x0DF2;
 
 static HANDLE g_hDevice     = INVALID_HANDLE_VALUE;
 static bool   g_isBluetooth = false;
+static BYTE   g_btSeq       = 0;     // Bluetooth output sequence (0-15), under g_ioLock
 static SRWLOCK g_ioLock     = SRWLOCK_INIT;
 static SRWLOCK g_stateLock  = SRWLOCK_INIT;
 
@@ -45,12 +46,20 @@ static void LogMsg(const char* fmt, ...) {
 
 #include "DualSenseCore.h"
 
+// Next Bluetooth output sequence number (caller holds g_ioLock). USB ignores it.
+static BYTE NextBtSeqLocked() {
+    BYTE s = g_btSeq;
+    g_btSeq = BYTE((g_btSeq + 1) & 0x0F);
+    return s;
+}
+
 // --- 1. Send Real Rumble & Event-Driven Trigger Effects (Worker Thread Only) ---
 static void SendDualSenseOutputLocked(BYTE leftMotor, BYTE rightMotor, bool resetAll = false) {
     if (g_hDevice == INVALID_HANDLE_VALUE) return;
 
     BYTE report[DS_MAX_REPORT_LEN];
-    DWORD reportLen = BuildLegacyReport(report, g_isBluetooth, leftMotor, rightMotor, resetAll);
+    DWORD reportLen = BuildLegacyReport(report, g_isBluetooth, leftMotor, rightMotor, resetAll,
+                                        g_isBluetooth ? NextBtSeqLocked() : 0);
 
     DWORD written = 0;
     WriteFile(g_hDevice, report, reportLen, &written, nullptr);
@@ -99,6 +108,7 @@ static bool OpenDualSenseLocked() {
                     if (caps.InputReportByteLength == 64 || caps.InputReportByteLength == 78) {
                         g_hDevice = h;
                         g_isBluetooth = (caps.InputReportByteLength == 78);
+                        g_btSeq = 0;
                         LogMsg("Opened DualSense PID=0x%04X InputLen=%u BT=%d",
                                attr.ProductID, caps.InputReportByteLength, g_isBluetooth ? 1 : 0);
                         HeapFree(GetProcessHeap(), 0, detail);

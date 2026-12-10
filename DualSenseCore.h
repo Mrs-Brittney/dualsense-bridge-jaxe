@@ -9,7 +9,21 @@
 typedef unsigned char BYTE; // same type as <windows.h>'s BYTE
 
 // --- Output report framing ---
+// USB: report 0x02, 48 bytes: [0] = 0x02, [1..47] = the 47-byte common block.
+// Bluetooth: report 0x31, 78 bytes, per Linux hid-playstation.c
+// (struct dualsense_output_report_bt) and SDL's SDL_hidapi_ps5.c:
+//   [0] = 0x31, [1] = seq_tag (sequence number in the upper nibble, tag 0 in
+//   the lower), [2] = 0x10 (tag), [3..49] = common block, [50..73] reserved,
+//   [74..77] = CRC-32 (little endian) over 0xA2 followed by bytes 0..73.
+// Linux increments the sequence on every report (wrapping at 16); SDL sends 0.
+// We follow Linux.
 constexpr uint32_t DS_MAX_REPORT_LEN = 78; // Bluetooth 0x31 report; USB 0x02 is 48
+constexpr uint32_t DS_USB_REPORT_LEN = 48;
+constexpr uint32_t DS_BT_REPORT_LEN  = 78;
+constexpr BYTE     DS_USB_OUTPUT_ID  = 0x02;
+constexpr BYTE     DS_BT_OUTPUT_ID   = 0x31;
+constexpr BYTE     DS_BT_OUTPUT_TAG  = 0x10;
+constexpr int      DS_BT_CRC_OFFSET  = 74;
 
 static uint32_t ComputeBtCrc32(const BYTE* data, size_t len) {
     uint32_t crc = ~0xEADA2D49u;
@@ -31,23 +45,34 @@ static void WriteTriggerEffect(BYTE* dst, BYTE mode, BYTE p0 = 0, BYTE p1 = 0, B
     dst[5] = p4;
 }
 
-// Legacy report: built exactly as the original bridge built it.
-// `report` must hold DS_MAX_REPORT_LEN bytes; returns the length to write.
-static uint32_t BuildLegacyReport(BYTE* report, bool bluetooth, BYTE leftMotor, BYTE rightMotor, bool resetAll) {
+// Zeroes `report` (DS_MAX_REPORT_LEN bytes), writes the header and returns the
+// offset of the common block; *len receives the length to write.
+static int FrameOutputReport(BYTE* report, bool bluetooth, BYTE btSeq, uint32_t* len) {
     memset(report, 0, DS_MAX_REPORT_LEN);
-    int offset = 0;
-    uint32_t reportLen = 48;
-
     if (bluetooth) {
-        report[0] = 0x31;
-        report[1] = 0x02;
-        offset = 2;
-        reportLen = 78;
-    } else {
-        report[0] = 0x02;
-        offset = 1;
-        reportLen = 48;
+        report[0] = DS_BT_OUTPUT_ID;
+        report[1] = BYTE((btSeq & 0x0F) << 4);
+        report[2] = DS_BT_OUTPUT_TAG;
+        *len = DS_BT_REPORT_LEN;
+        return 3;
     }
+    report[0] = DS_USB_OUTPUT_ID;
+    *len = DS_USB_REPORT_LEN;
+    return 1;
+}
+
+// Bluetooth only: CRC-32 of 0xA2 + bytes 0..73 into bytes 74..77.
+static void SealOutputReport(BYTE* report, bool bluetooth) {
+    if (!bluetooth) return;
+    uint32_t crc = ComputeBtCrc32(report, DS_BT_CRC_OFFSET);
+    memcpy(&report[DS_BT_CRC_OFFSET], &crc, sizeof(crc));
+}
+
+// Legacy report: the original bridge's mapping (USB bytes unchanged).
+// `report` must hold DS_MAX_REPORT_LEN bytes; returns the length to write.
+static uint32_t BuildLegacyReport(BYTE* report, bool bluetooth, BYTE leftMotor, BYTE rightMotor, bool resetAll, BYTE btSeq = 0) {
+    uint32_t reportLen = 0;
+    int offset = FrameOutputReport(report, bluetooth, btSeq, &reportLen);
 
     report[offset + 0] = 0x0F;
     report[offset + 1] = 0x14;
@@ -97,10 +122,6 @@ static uint32_t BuildLegacyReport(BYTE* report, bool bluetooth, BYTE leftMotor, 
         report[offset + 46] = b;
     }
 
-    if (bluetooth) {
-        uint32_t crc = ComputeBtCrc32(report, 74);
-        memcpy(&report[74], &crc, sizeof(crc));
-    }
-
+    SealOutputReport(report, bluetooth);
     return reportLen;
 }
