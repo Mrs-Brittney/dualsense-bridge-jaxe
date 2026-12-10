@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <cmath>
 #include <initializer_list>
 #include <vector>
 
@@ -465,6 +466,72 @@ static void TestNotch() {
     g_tc = saved;
 }
 
+// Audio haptics prototype: ring, low-pass, synth, detector, channel placement.
+static double ToneGain(double fs, double fc, double f) {
+    LowPass4 lp; lp.Set(fs, fc);
+    double peak = 0;
+    for (int i = 0; i < int(fs); ++i) {
+        float y = lp.Run(float(std::sin(6.28318530717958647692 * f * i / fs)));
+        if (i > int(fs) / 2 && std::fabs(y) > peak) peak = std::fabs(y);
+    }
+    return 20.0 * std::log10(peak);
+}
+static void TestHaptics() {
+    static SpscRing<8> ring;
+    float in[10] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 }, out[10] = {};
+    CHECK(ring.Push(in, 10) == 8 && ring.Size() == 8, "ring holds N");
+    CHECK(ring.Pop(out, 3) == 3 && out[0] == 1 && out[2] == 3, "ring pops in order");
+    CHECK(ring.Push(in + 8, 2) == 2 && ring.Size() == 7, "ring wraps");
+    CHECK(ring.Pop(out, 10) == 7 && out[4] == 8 && out[5] == 9 && out[6] == 10, "ring order across wrap");
+    CHECK(ring.Pop(out, 1) == 0, "empty ring");
+
+    double g100 = ToneGain(48000, 1500, 100), g1500 = ToneGain(48000, 1500, 1500), g6k = ToneGain(48000, 1500, 6000);
+    CHECK(std::fabs(g100) < 0.2, "LPF passes 100 Hz (%.2f dB)", g100);
+    CHECK(g1500 < -2.0 && g1500 > -4.0, "LPF -3 dB at the cutoff (%.2f dB)", g1500);
+    CHECK(g6k < -40.0, "LPF cuts 6 kHz (%.2f dB)", g6k);
+
+    HapticSynth s; float lr[2 * 480];
+    s.Render(lr, 480, 48000, 0, 0, 1.0);
+    double e0 = 0; for (float v : lr) e0 += v * v;
+    CHECK(e0 == 0.0, "synth silent at rest");
+    for (int k = 0; k < 10; ++k) s.Render(lr, 480, 48000, 200, 0, 1.0);
+    double eL = 0, eR = 0; for (int i = 0; i < 480; ++i) { eL += lr[2 * i] * lr[2 * i]; eR += lr[2 * i + 1] * lr[2 * i + 1]; }
+    CHECK(eL > 10.0 && eR == 0.0, "low-frequency motor -> left actuator only");
+    HapticSynth b; b.Impact(48000);
+    b.Render(lr, 480, 48000, 0, 0, 1.0);
+    double first = 0; for (float v : lr) first += v * v;
+    for (int k = 0; k < 20; ++k) b.Render(lr, 480, 48000, 0, 0, 1.0);
+    double later = 0; for (float v : lr) later += v * v;
+    CHECK(first > 1.0 && later < first * 0.001, "impact burst decays (%.3f -> %.6f)", first, later);
+    bool bounded = true; HapticSynth z; z.Impact(48000); z.Shot(48000);
+    for (int k = 0; k < 5; ++k) { z.Render(lr, 480, 48000, 255, 255, 4.0); for (float v : lr) if (v > 1.0f || v < -1.0f) bounded = false; }
+    CHECK(bounded, "synth output clipped to +-1");
+
+    HapticEventDetector d; int shots = 0, impacts = 0;
+    for (int t = 0; t < 1000; t += 5) {
+        int r = (t % 100) < 30 ? 200 : 0;
+        int ev = d.Feed(uint64_t(t), 0, r);
+        if (ev & HapticEventDetector::SHOT) ++shots;
+        if (ev & HapticEventDetector::IMPACT) ++impacts;
+    }
+    CHECK(shots == 10, "10 shots in 1 s at 10 Hz (%d)", shots);
+    HapticEventDetector d2; int imp = 0;
+    for (int t = 0; t < 400; t += 5) imp += (d2.Feed(uint64_t(t), t < 200 ? 20 : 220, 0) & HapticEventDetector::IMPACT) ? 1 : 0;
+    CHECK(imp == 1, "one impact for one fast rise (%d)", imp);
+
+    CHECK(NameContainsNoCase(L"Speakers (DualSense Wireless Controller)", L"wireless controller") &&
+          !NameContainsNoCase(L"Realtek Speakers", L"Wireless Controller") && !NameContainsNoCase(L"x", L""), "endpoint name match");
+    float fr[3 * 4], lr2[6] = { 0.1f, 0.2f, 0.3f, 0.4f, 0.5f, 0.6f };
+    PlaceOnHapticChannels(fr, lr2, 3, 4);
+    CHECK(fr[0] == 0 && fr[1] == 0 && fr[2] == 0.1f && fr[3] == 0.2f && fr[10] == 0.5f && fr[11] == 0.6f, "channels 3-4 carry the actuators");
+
+    // Report side: audioHaptics clears only the rumble-emulation bits and the motors.
+    OutputOptions ah; ah.audioHaptics = true;
+    BYTE a[DS_MAX_REPORT_LEN], h[DS_MAX_REPORT_LEN];
+    BuildLegacyReport(a, false, 200, 180, false); BuildLegacyReport(h, false, 200, 180, false, 0, &ah);
+    CHECK(h[1] == (a[1] & ~0x03) && h[3] == 0 && h[4] == 0 && memcmp(h + 5, a + 5, 43) == 0 && h[2] == a[2], "audioHaptics report bytes");
+}
+
 int main() {
     TestLegacyUsbIdentical();
     TestBluetoothFraming();
@@ -478,6 +545,7 @@ int main() {
     TestTunedOverlay();
     TestGoldensAgree();
     TestNotch();
+    TestHaptics();
     if (g_fails) { printf("FAILED: %d checks, %d failed\n", g_checks, g_fails); return 1; }
     printf("ALL PASS: %d checks, 0 failed\n", g_checks);
     return 0;

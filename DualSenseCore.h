@@ -9,6 +9,8 @@
 #include <cstdint>
 #include <cstddef>
 #include <cstring>
+#include <cmath>
+#include <atomic>
 
 typedef unsigned char BYTE; // same type as <windows.h>'s BYTE
 
@@ -88,6 +90,7 @@ struct GameOverlay {
 struct OutputOptions {
     bool lightbarOff = false; // [Lightbar] Mode=off: RGB 0,0,0 instead of the rumble colour
     GameOverlay game;
+    bool audioHaptics = false; // [Haptics] stream running: no rumble emulation, motors 0
 };
 
 // `c` is the common block (report + offset); `lightReset` is the builder's
@@ -96,6 +99,12 @@ static void ApplyOutputOptions(BYTE* c, bool lightReset, const OutputOptions* op
     if (!opt) return;
     if (opt->lightbarOff && !lightReset) {
         c[44] = 0; c[45] = 0; c[46] = 0; // lightbar red/green/blue
+    }
+    if (opt->audioHaptics) {
+        // The actuators play the audio stream only while no rumble emulation is
+        // requested (valid_flag0 0x01 compatible vibration / 0x02 haptics select).
+        c[0] &= BYTE(~0x03u);
+        c[2] = 0; c[3] = 0;
     }
     const GameOverlay& g = opt->game;
     if (!g.active) return;
@@ -281,6 +290,146 @@ static inline int LevelFromForce(int force) { // 0-255 force byte -> level 0-8 (
 static inline int ZoneFromPosition(int pos) { // 0-255 travel byte -> zone 0-9
     int z = pos * 10 / 256;
     return z < 0 ? 0 : (z > 9 ? 9 : z);
+}
+
+// --- Audio haptics prototype ([Haptics], off by default) ---
+// Over USB the DualSense is also a 4-channel 48 kHz audio device: channels
+// 1-2 go to the headset/speaker, 3-4 drive the left/right voice-coil
+// actuators. Writing low-frequency audio to channels 3-4 is "audio haptics".
+// The pad only plays them while output reports leave the rumble-emulation bits
+// (valid_flag0 0x01 / 0x02) clear, so while the stream runs the bridge clears
+// those bits, renders the game's rumble as actuator audio instead, and keeps
+// SDL's rumble packets (which set 0x02) from going out.
+
+// Single-producer / single-consumer ring of float samples; N is a power of two.
+template <size_t N>
+struct SpscRing {
+    static_assert(N >= 2 && (N & (N - 1)) == 0, "N must be a power of two");
+    std::atomic<size_t> head{ 0 }; // next write (producer)
+    std::atomic<size_t> tail{ 0 }; // next read (consumer)
+    float buf[N] = {};
+    size_t Size() const { return head.load(std::memory_order_acquire) - tail.load(std::memory_order_acquire); }
+    size_t Push(const float* s, size_t n) { // returns how many fitted
+        size_t h = head.load(std::memory_order_relaxed), t = tail.load(std::memory_order_acquire);
+        size_t room = N - (h - t); if (n > room) n = room;
+        for (size_t i = 0; i < n; ++i) buf[(h + i) & (N - 1)] = s[i];
+        head.store(h + n, std::memory_order_release);
+        return n;
+    }
+    size_t Pop(float* d, size_t n) { // returns how many were read
+        size_t t = tail.load(std::memory_order_relaxed), h = head.load(std::memory_order_acquire);
+        size_t have = h - t; if (n > have) n = have;
+        for (size_t i = 0; i < n; ++i) d[i] = buf[(t + i) & (N - 1)];
+        tail.store(t + n, std::memory_order_release);
+        return n;
+    }
+};
+
+// Second-order low-pass section (RBJ audio-EQ-cookbook formulas).
+struct Biquad {
+    double b0 = 1, b1 = 0, b2 = 0, a1 = 0, a2 = 0, z1 = 0, z2 = 0;
+    void LowPass(double fs, double fc, double q) {
+        const double kPi = 3.14159265358979323846;
+        double w0 = 2.0 * kPi * fc / fs, c = std::cos(w0), al = std::sin(w0) / (2.0 * q), a0 = 1.0 + al;
+        b0 = (1.0 - c) / 2.0 / a0; b1 = (1.0 - c) / a0; b2 = b0; a1 = -2.0 * c / a0; a2 = (1.0 - al) / a0;
+        z1 = z2 = 0;
+    }
+    double Run(double x) { // transposed direct form II
+        double y = b0 * x + z1;
+        z1 = b1 * x - a1 * y + z2;
+        z2 = b2 * x - a2 * y;
+        return y;
+    }
+};
+
+// 4th-order Butterworth low-pass: two sections with Q 0.5412 and 1.3066.
+struct LowPass4 {
+    Biquad s1, s2;
+    void Set(double fs, double fc) { s1.LowPass(fs, fc, 0.54119610); s2.LowPass(fs, fc, 1.30656296); }
+    float Run(float x) { return float(s2.Run(s1.Run(double(x)))); }
+};
+
+// Rumble -> actuator audio. Sustained motor levels become two low tones (left
+// actuator ~45 Hz for the low-frequency motor, right ~170 Hz for the
+// high-frequency one); detected shots and impacts add short decaying bursts to
+// both. Amplitudes are smoothed so level changes do not click.
+struct HapticSynth {
+    struct Burst { double amp = 0, freq = 0, phase = 0, decay = 0; int left = 0; };
+    Burst burst[4];
+    double phL = 0, phR = 0, ampL = 0, ampR = 0;
+    // Events from HapticEventDetector.
+    void Shot(double fs)   { Add(0.55, 120.0, 0.060, fs); }
+    void Impact(double fs) { Add(0.90, 55.0, 0.160, fs); }
+    void Add(double amp, double freq, double seconds, double fs) {
+        int k = 0;
+        for (int i = 1; i < 4; ++i) if (burst[i].left < burst[k].left) k = i;
+        burst[k].amp = amp; burst[k].freq = freq; burst[k].phase = 0;
+        burst[k].left = int(seconds * fs);
+        burst[k].decay = std::exp(-5.0 / (seconds * fs)); // ~-43 dB at the end
+    }
+    // Renders `frames` stereo frames (left actuator, right actuator) into `lr`.
+    void Render(float* lr, int frames, double fs, int lMot, int rMot, double gain) {
+        const double kTwoPi = 6.28318530717958647692;
+        double tL = 0.6 * lMot / 255.0, tR = 0.45 * rMot / 255.0, k = 1.0 - std::exp(-1.0 / (0.010 * fs)); // 10 ms smoothing
+        for (int i = 0; i < frames; ++i) {
+            ampL += (tL - ampL) * k; ampR += (tR - ampR) * k;
+            double l = ampL * std::sin(phL), r = ampR * std::sin(phR);
+            phL += kTwoPi * 45.0 / fs;  if (phL > kTwoPi) phL -= kTwoPi;
+            phR += kTwoPi * 170.0 / fs; if (phR > kTwoPi) phR -= kTwoPi;
+            for (Burst& b : burst) {
+                if (b.left <= 0) continue;
+                double v = b.amp * std::sin(b.phase);
+                l += v; r += v;
+                b.phase += kTwoPi * b.freq / fs; if (b.phase > kTwoPi) b.phase -= kTwoPi;
+                b.amp *= b.decay; --b.left;
+            }
+            l *= gain; r *= gain;
+            lr[2 * i]     = float(l > 1.0 ? 1.0 : (l < -1.0 ? -1.0 : l));
+            lr[2 * i + 1] = float(r > 1.0 ? 1.0 : (r < -1.0 ? -1.0 : r));
+        }
+    }
+};
+
+// Shots (rising edges on the high-frequency motor) and impacts (a fast rise of
+// the stronger motor) from the rumble levels, sampled every few ms.
+struct HapticEventDetector {
+    static constexpr int SHOT = 1, IMPACT = 2;
+    bool rLow = true;
+    int  hist[16] = {}; uint64_t histT[16] = {}; int n = 0;
+    uint64_t lastImpact = 0;
+    int Feed(uint64_t nowMs, int lMot, int rMot) {
+        int ev = 0;
+        if (rLow && rMot >= 120) { ev |= SHOT; rLow = false; }
+        else if (rMot <= 60) rLow = true;
+        int m = lMot > rMot ? lMot : rMot, lo = m;
+        for (int i = 0; i < 16 && i < n; ++i) if (nowMs - histT[i] <= 40 && hist[i] < lo) lo = hist[i];
+        if (m - lo >= 100 && nowMs - lastImpact >= 150) { ev |= IMPACT; lastImpact = nowMs; }
+        hist[n % 16] = m; histT[n % 16] = nowMs; ++n;
+        return ev;
+    }
+};
+
+// Endpoint match: case-insensitive substring of the friendly name (Windows
+// names the DualSense "Speakers (DualSense Wireless Controller)" or
+// "Wireless Controller").
+static inline bool NameContainsNoCase(const wchar_t* name, const wchar_t* part) {
+    if (!name || !part || !*part) return false;
+    auto low = [](wchar_t c) { return (c >= L'A' && c <= L'Z') ? wchar_t(c - L'A' + L'a') : c; };
+    for (const wchar_t* s = name; *s; ++s) {
+        const wchar_t *a = s, *b = part;
+        while (*a && *b && low(*a) == low(*b)) { ++a; ++b; }
+        if (!*b) return true;
+    }
+    return false;
+}
+
+// Interleaves left/right actuator samples into channels 3-4 (index 2, 3) of
+// `chans`-channel float frames; the other channels are silent.
+static inline void PlaceOnHapticChannels(float* dst, const float* lr, int frames, int chans) {
+    for (int i = 0; i < frames; ++i) {
+        for (int c = 0; c < chans; ++c) dst[i * chans + c] = 0.0f;
+        if (chans >= 4) { dst[i * chans + 2] = lr[2 * i]; dst[i * chans + 3] = lr[2 * i + 1]; }
+    }
 }
 
 // --- Throttle for the [Debug] state log: at most `hz` lines per second ---

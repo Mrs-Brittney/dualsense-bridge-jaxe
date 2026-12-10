@@ -461,16 +461,29 @@ static PFN_GetProcAddress     Orig_GetProcAddress     = nullptr;
 
 // [General] ExclusiveOutput=1: SDL's own rumble packets are not sent (we report
 // success), so the bridge is the only writer of output reports. Off by default.
-static bool Exclusive() { return g_ghLoaded.load(std::memory_order_acquire) && g_exclusiveOutput.load(std::memory_order_relaxed) != 0; }
+// [Haptics] stream running: SDL's rumble packets would switch the actuators back
+// to rumble, so they are held back too (one zero-rumble call goes through first
+// to end SDL's held rumble).
+static std::atomic<bool> g_hapticsRunning{ false };
+static std::atomic<bool> g_sdlZeroSent{ false };
+static bool Exclusive() {
+    if (g_hapticsRunning.load(std::memory_order_acquire)) return true;
+    return g_ghLoaded.load(std::memory_order_acquire) && g_exclusiveOutput.load(std::memory_order_relaxed) != 0;
+}
+static bool HapticsHoldBack() { // true once the zero-rumble call was sent (reset when the stream starts)
+    return g_sdlZeroSent.exchange(true, std::memory_order_acq_rel);
+}
 
 static bool WINAPI Hook_SDL_RumbleGamepad(void* gamepad, uint16_t low_frequency_rumble, uint16_t high_frequency_rumble, uint32_t duration_ms) {
     QueueGameRumble16(low_frequency_rumble, high_frequency_rumble, duration_ms);
+    if (g_hapticsRunning.load(std::memory_order_acquire) && !HapticsHoldBack() && Orig_SDL_RumbleGamepad) return Orig_SDL_RumbleGamepad(gamepad, 0, 0, 0);
     if (Exclusive()) return true;
     return Orig_SDL_RumbleGamepad ? Orig_SDL_RumbleGamepad(gamepad, low_frequency_rumble, high_frequency_rumble, duration_ms) : true;
 }
 
 static bool WINAPI Hook_SDL_RumbleJoystick(void* joystick, uint16_t low_frequency_rumble, uint16_t high_frequency_rumble, uint32_t duration_ms) {
     QueueGameRumble16(low_frequency_rumble, high_frequency_rumble, duration_ms);
+    if (g_hapticsRunning.load(std::memory_order_acquire) && !HapticsHoldBack() && Orig_SDL_RumbleJoystick) return Orig_SDL_RumbleJoystick(joystick, 0, 0, 0);
     if (Exclusive()) return true;
     return Orig_SDL_RumbleJoystick ? Orig_SDL_RumbleJoystick(joystick, low_frequency_rumble, high_frequency_rumble, duration_ms) : true;
 }
@@ -1014,6 +1027,252 @@ static DWORD WINAPI GameHookThread(LPVOID) {
     return 0;
 }
 
+// --- 9. [Haptics] audio haptics prototype (off by default) ---
+// USB only. Finds the DualSense render endpoint (friendly name match, or an
+// exact EndpointId), opens it with WASAPI and streams actuator audio on
+// channels 3-4. While the stream runs, our output reports clear the rumble-
+// emulation bits (OutputOptions::audioHaptics) and SDL's rumble packets are
+// held back, because either would switch the actuators back to rumble.
+// Mode=synthetic renders the game's rumble (SDL_RumbleGamepad levels) as
+// actuator audio plus short bursts for detected shots and impacts.
+// Mode=game also locates the title's haptics mixer and logs it (no patch); its
+// output would feed g_hapticsRing, which has no producer yet, so it renders the
+// synthetic signal too. Any failure (Bluetooth, no endpoint, unexpected
+// format, device lost) stops the stream and the normal rumble path continues.
+#include <mmdeviceapi.h>
+#include <audioclient.h>
+#ifdef _MSC_VER
+#pragma comment(lib, "ole32.lib")
+#endif
+
+struct HapticsConfig {
+    int      mode       = 0;      // Mode: off (0) | synthetic (1) | game (2)
+    wchar_t  endpoint[128]   = L"Wireless Controller"; // Endpoint: friendly-name substring
+    wchar_t  endpointId[512] = L"";                    // EndpointId: exact id (wins over Endpoint)
+    int      exclusive  = 0;      // Exclusive: WASAPI exclusive mode (4 ch, 48 kHz, 16-bit)
+    int      gainPct    = 100;    // Gain: percent (0-200)
+    int      cutoffHz   = 1500;   // CutoffHz: low-pass on the actuator signal (100-4000)
+    int      latencyMs  = 20;     // LatencyMs: target buffer (10-100)
+    uint64_t mixerRva   = 0x4E59960; // MixerRva: hint for Mode=game (logged only)
+    char     mixerSig[512] = "";  // MixerSignature: byte pattern for Mode=game (logged only)
+};
+static HapticsConfig     g_hc;
+static SpscRing<16384>   g_hapticsRing; // stereo-interleaved actuator samples from a game source (none yet)
+
+static void LoadHapticsConfig() {
+    HapticsConfig d;
+    const wchar_t* S = L"Haptics";
+    wchar_t mode[16] = L"off";
+    if (g_iniFound) GetPrivateProfileStringW(S, L"Mode", L"off", mode, 16, g_iniPath);
+    if (_wcsicmp(mode, L"synthetic") == 0) g_hc.mode = 1;
+    else if (_wcsicmp(mode, L"game") == 0) g_hc.mode = 2;
+    else { g_hc.mode = 0; if (_wcsicmp(mode, L"off") != 0) LogMsg("Config: invalid [Haptics] Mode '%ls'; using off", mode); }
+    if (g_iniFound) {
+        GetPrivateProfileStringW(S, L"Endpoint", d.endpoint, g_hc.endpoint, 128, g_iniPath);
+        GetPrivateProfileStringW(S, L"EndpointId", L"", g_hc.endpointId, 512, g_iniPath);
+        wchar_t sig[512] = L"";
+        GetPrivateProfileStringW(S, L"MixerSignature", L"", sig, 512, g_iniPath);
+        WideCharToMultiByte(CP_ACP, 0, sig, -1, g_hc.mixerSig, int(sizeof(g_hc.mixerSig)), nullptr, nullptr);
+    }
+    g_hc.exclusive = ReadIniInt(S, L"Exclusive", d.exclusive, 0, 1);
+    g_hc.gainPct   = ReadIniInt(S, L"Gain",      d.gainPct,   0, 200);
+    g_hc.cutoffHz  = ReadIniInt(S, L"CutoffHz",  d.cutoffHz,  100, 4000);
+    g_hc.latencyMs = ReadIniInt(S, L"LatencyMs", d.latencyMs, 10, 100);
+    g_hc.mixerRva  = ReadIniU64(S, L"MixerRva",  d.mixerRva);
+    if (g_hc.mode)
+        LogMsg("Config: [Haptics] Mode=%s Endpoint='%ls'%s Exclusive=%d Gain=%d%% CutoffHz=%d LatencyMs=%d",
+               g_hc.mode == 1 ? "synthetic" : "game", g_hc.endpoint, g_hc.endpointId[0] ? " (EndpointId set)" : "",
+               g_hc.exclusive, g_hc.gainPct, g_hc.cutoffHz, g_hc.latencyMs);
+}
+
+// Public, documented COM identifiers (mmdeviceapi.h / audioclient.h /
+// functiondiscoverykeys_devpkey.h / ksmedia.h), defined here so no uuid lib is needed.
+static const GUID kClsidMMDeviceEnumerator = { 0xBCDE0395, 0xE52F, 0x467C, { 0x8E, 0x3D, 0xC4, 0x57, 0x92, 0x91, 0x69, 0x2E } };
+static const GUID kIidMMDeviceEnumerator   = { 0xA95664D2, 0x9614, 0x4F35, { 0xA7, 0x46, 0xDE, 0x8D, 0xB6, 0x36, 0x17, 0xE6 } };
+static const GUID kIidAudioClient          = { 0x1CB9AD4C, 0xDBFA, 0x4C32, { 0xB1, 0x78, 0xC2, 0xF5, 0x68, 0xA7, 0x03, 0xB2 } };
+static const GUID kIidAudioRenderClient    = { 0xF294ACFC, 0x3146, 0x4483, { 0xA7, 0xBF, 0xAD, 0xDC, 0xA7, 0xC2, 0x60, 0xE2 } };
+static const GUID kSubtypeFloat            = { 0x00000003, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71 } };
+static const GUID kSubtypePcm              = { 0x00000001, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71 } };
+static const PROPERTYKEY kPkeyFriendlyName = { { 0xA45C254E, 0xDF1C, 0x4EFD, { 0x80, 0x20, 0x67, 0xD1, 0x46, 0xA8, 0x50, 0xE0 } }, 14 };
+
+template <class T> static void SafeRelease(T*& p) { if (p) { p->Release(); p = nullptr; } }
+
+// Lists the active render endpoints (once) and returns the one to use.
+static IMMDevice* FindHapticsEndpoint(IMMDeviceEnumerator* en, bool logAll) {
+    IMMDeviceCollection* col = nullptr;
+    if (FAILED(en->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, &col))) return nullptr;
+    UINT count = 0; col->GetCount(&count);
+    IMMDevice* pick = nullptr; int matches = 0;
+    for (UINT i = 0; i < count; ++i) {
+        IMMDevice* dev = nullptr;
+        if (FAILED(col->Item(i, &dev))) continue;
+        LPWSTR id = nullptr; dev->GetId(&id);
+        wchar_t name[256] = L"?";
+        IPropertyStore* ps = nullptr;
+        if (SUCCEEDED(dev->OpenPropertyStore(STGM_READ, &ps))) {
+            PROPVARIANT v; PropVariantInit(&v);
+            if (SUCCEEDED(ps->GetValue(kPkeyFriendlyName, &v)) && v.vt == VT_LPWSTR && v.pwszVal) wcsncpy_s(name, v.pwszVal, _TRUNCATE);
+            PropVariantClear(&v);
+            ps->Release();
+        }
+        bool match = g_hc.endpointId[0] ? (id && wcscmp(id, g_hc.endpointId) == 0) : NameContainsNoCase(name, g_hc.endpoint);
+        if (logAll) LogMsg("Haptics: render endpoint '%ls' id=%ls%s", name, id ? id : L"?", match ? "  <- match" : "");
+        if (match && ++matches == 1) { pick = dev; dev = nullptr; }
+        if (id) CoTaskMemFree(id);
+        SafeRelease(dev);
+    }
+    col->Release();
+    if (matches > 1 && logAll) LogMsg("Haptics: %d endpoints match; using the first (set [Haptics] EndpointId to choose)", matches);
+    return pick;
+}
+
+static bool BluetoothNow() {
+    AcquireSRWLockShared(&g_ioLock);
+    bool bt = g_hDevice != INVALID_HANDLE_VALUE && g_isBluetooth;
+    ReleaseSRWLockShared(&g_ioLock);
+    return bt;
+}
+
+// Mode=game: locate the title's haptics mixer and log it. Read-only.
+static void LocateHapticsMixer() {
+    uintptr_t base = 0; PeView pe;
+    if (FindTitleImage(&base, &pe) != 1) { LogMsg("Haptics: mixer locate: title image not found uniquely"); return; }
+    if (g_hc.mixerSig[0]) {
+        static int16_t pat[256];
+        int len = ParsePattern(g_hc.mixerSig, pat, 256);
+        uintptr_t hit = 0;
+        int n = len >= 8 ? ScanExecForSignature(base, pe, pat, len, &hit) : -1;
+        if (n == 1) LogMsg("Haptics: MixerSignature hit at RVA 0x%llX", (unsigned long long)(hit - base));
+        else        LogMsg("Haptics: MixerSignature matched %d times (pattern %d bytes)", n, len);
+        return;
+    }
+    uintptr_t p = base + uintptr_t(g_hc.mixerRva);
+    MEMORY_BASIC_INFORMATION mbi{};
+    bool exec = g_hc.mixerRva + 16 <= pe.sizeOfImage && VirtualQuery(reinterpret_cast<void*>(p), &mbi, sizeof(mbi)) &&
+                mbi.State == MEM_COMMIT && (mbi.Protect & (PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE));
+    if (!exec) { LogMsg("Haptics: MixerRva 0x%llX is not readable code in this image", (unsigned long long)g_hc.mixerRva); return; }
+    const BYTE* b = reinterpret_cast<const BYTE*>(p);
+    char hex[16 * 3 + 1]; for (int i = 0; i < 16; ++i) snprintf(hex + 3 * i, 4, "%02X ", b[i]);
+    LogMsg("Haptics: MixerRva 0x%llX (image 0x%llX) starts: %s(logged only; not patched)",
+           (unsigned long long)g_hc.mixerRva, (unsigned long long)base, hex);
+}
+
+static DWORD WINAPI HapticsThread(LPVOID) {
+    LoadHapticsConfig();
+    if (!g_hc.mode) return 0;
+    if (!g_exclusiveOutput.load())
+        LogMsg("Haptics: while the stream runs SDL's rumble packets are held back (they set 'disable audio haptics'), as with ExclusiveOutput=1");
+    HRESULT hrCo = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    bool listed = false, btLogged = false, mixerLogged = false;
+    uint64_t start = NowMs();
+    static float lr[2 * 9600], frame[8 * 9600];
+    while (g_running.load()) {
+        if (g_hc.mode == 2 && !mixerLogged && NowMs() - start >= 20000) { LocateHapticsMixer(); mixerLogged = true; }
+        if (BluetoothNow()) {
+            if (!btLogged) { LogMsg("Haptics: controller is on Bluetooth; audio haptics need USB (off, rumble path continues)"); btLogged = true; }
+            Sleep(2000); continue;
+        }
+        IMMDeviceEnumerator* en = nullptr; IMMDevice* dev = nullptr; IAudioClient* ac = nullptr; IAudioRenderClient* rc = nullptr;
+        WAVEFORMATEX* mix = nullptr; WAVEFORMATEXTENSIBLE ex{};
+        const WAVEFORMATEX* fmt = nullptr; bool isFloat = false; UINT32 bufFrames = 0; int chans = 0; double fs = 48000;
+        bool ok = SUCCEEDED(CoCreateInstance(kClsidMMDeviceEnumerator, nullptr, CLSCTX_ALL, kIidMMDeviceEnumerator, reinterpret_cast<void**>(&en)));
+        if (ok) { dev = FindHapticsEndpoint(en, !listed); listed = true; ok = dev != nullptr; }
+        if (ok) ok = SUCCEEDED(dev->Activate(kIidAudioClient, CLSCTX_ALL, nullptr, reinterpret_cast<void**>(&ac)));
+        REFERENCE_TIME dur = REFERENCE_TIME(g_hc.latencyMs) * 10000;
+        if (ok && g_hc.exclusive) {
+            ex.Format.wFormatTag = WAVE_FORMAT_EXTENSIBLE; ex.Format.nChannels = 4; ex.Format.nSamplesPerSec = 48000;
+            ex.Format.wBitsPerSample = 16; ex.Format.nBlockAlign = 8; ex.Format.nAvgBytesPerSec = 48000 * 8;
+            ex.Format.cbSize = sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX);
+            ex.Samples.wValidBitsPerSample = 16; ex.dwChannelMask = 0x33; // FL FR BL BR (quad)
+            ex.SubFormat = kSubtypePcm;
+            if (SUCCEEDED(ac->Initialize(AUDCLNT_SHAREMODE_EXCLUSIVE, 0, dur, dur, &ex.Format, nullptr))) fmt = &ex.Format;
+            else {
+                LogMsg("Haptics: exclusive 4ch/48k/16-bit refused; trying shared mode");
+                SafeRelease(ac);
+                ok = SUCCEEDED(dev->Activate(kIidAudioClient, CLSCTX_ALL, nullptr, reinterpret_cast<void**>(&ac)));
+            }
+        }
+        if (ok && !fmt) {
+            ok = SUCCEEDED(ac->GetMixFormat(&mix));
+            if (ok) ok = SUCCEEDED(ac->Initialize(AUDCLNT_SHAREMODE_SHARED, 0, dur * 2, 0, mix, nullptr));
+            if (ok) fmt = mix;
+        }
+        if (ok) {
+            const GUID* sub = fmt->wFormatTag == WAVE_FORMAT_EXTENSIBLE ? &reinterpret_cast<const WAVEFORMATEXTENSIBLE*>(fmt)->SubFormat : nullptr;
+            isFloat = (fmt->wFormatTag == WAVE_FORMAT_IEEE_FLOAT || (sub && IsEqualGUID(*sub, kSubtypeFloat))) && fmt->wBitsPerSample == 32;
+            bool isPcm16 = (fmt->wFormatTag == WAVE_FORMAT_PCM || (sub && IsEqualGUID(*sub, kSubtypePcm))) && fmt->wBitsPerSample == 16;
+            chans = fmt->nChannels; fs = double(fmt->nSamplesPerSec);
+            LogMsg("Haptics: format %d ch, %lu Hz, %d-bit %s, %s mode", chans, (unsigned long)fmt->nSamplesPerSec, fmt->wBitsPerSample,
+                   isFloat ? "float" : (isPcm16 ? "PCM" : "other"), fmt == mix ? "shared" : "exclusive");
+            if (chans != 4 || !(isFloat || isPcm16) || fs < 8000 || fs > 192000) {
+                LogMsg("Haptics: need a 4-channel float32 or 16-bit endpoint; not streaming");
+                ok = false;
+            }
+        }
+        if (ok) ok = SUCCEEDED(ac->GetBufferSize(&bufFrames)) && SUCCEEDED(ac->GetService(kIidAudioRenderClient, reinterpret_cast<void**>(&rc)));
+        if (ok) ok = SUCCEEDED(ac->Start());
+        if (ok) {
+            LogMsg("Haptics: streaming (buffer %u frames); rumble-emulation bits off while running", bufFrames);
+            g_sdlZeroSent.store(false);
+            g_hapticsRunning.store(true);
+            HapticSynth syn; HapticEventDetector det; LowPass4 lpL, lpR;
+            lpL.Set(fs, g_hc.cutoffHz); lpR.Set(fs, g_hc.cutoffHz);
+            double gain = g_hc.gainPct / 100.0;
+            UINT32 target = UINT32(fs * g_hc.latencyMs / 1000.0); if (target > bufFrames) target = bufFrames;
+            if (target > 9600) target = 9600;
+            int sleepMs = g_hc.latencyMs / 4 > 1 ? g_hc.latencyMs / 4 : 1;
+            while (g_running.load() && !BluetoothNow()) {
+                UINT32 pad = 0;
+                if (FAILED(ac->GetCurrentPadding(&pad))) { LogMsg("Haptics: device lost; stopping"); break; }
+                UINT32 n = pad < target ? target - pad : 0;
+                if (n) {
+                    uint32_t packed = g_pendingRumble.load(std::memory_order_acquire);
+                    int lMot = int(uint16_t(packed >> 16) >> 8), rMot = int(uint16_t(packed & 0xFFFFu) >> 8);
+                    int ev = det.Feed(NowMs(), lMot, rMot);
+                    if (ev & HapticEventDetector::SHOT) syn.Shot(fs);
+                    if (ev & HapticEventDetector::IMPACT) syn.Impact(fs);
+                    if (g_hc.mode == 2 && g_hapticsRing.Size() >= size_t(2 * n)) g_hapticsRing.Pop(lr, size_t(2 * n));
+                    else syn.Render(lr, int(n), fs, lMot, rMot, gain);
+                    for (UINT32 i = 0; i < n; ++i) { lr[2 * i] = lpL.Run(lr[2 * i]); lr[2 * i + 1] = lpR.Run(lr[2 * i + 1]); }
+                    BYTE* out = nullptr;
+                    if (FAILED(rc->GetBuffer(n, &out))) { LogMsg("Haptics: GetBuffer failed; stopping"); break; }
+                    if (isFloat) PlaceOnHapticChannels(reinterpret_cast<float*>(out), lr, int(n), 4);
+                    else {
+                        PlaceOnHapticChannels(frame, lr, int(n), 4);
+                        int16_t* o = reinterpret_cast<int16_t*>(out);
+                        for (UINT32 i = 0; i < n * 4; ++i) o[i] = int16_t(frame[i] * 32767.0f);
+                    }
+                    rc->ReleaseBuffer(n, 0);
+                }
+                Sleep(DWORD(sleepMs));
+            }
+            g_hapticsRunning.store(false);
+            ac->Stop();
+            LogMsg("Haptics: stream stopped; normal rumble output");
+        }
+        SafeRelease(rc); SafeRelease(ac); SafeRelease(dev); SafeRelease(en);
+        if (mix) CoTaskMemFree(mix);
+        if (!ok) {
+            static int fails = 0;
+            if (++fails <= 3 || (fails % 60) == 0) LogMsg("Haptics: no usable DualSense endpoint (attempt %d); retrying every 5 s", fails);
+        }
+        btLogged = false;
+        for (int i = 0; i < 50 && g_running.load(); ++i) Sleep(100);
+    }
+    if (SUCCEEDED(hrCo)) CoUninitialize();
+    return 0;
+}
+
+// Mirrors g_hapticsRunning into the report options. True when it changed.
+static bool SyncHapticsFlag() {
+    bool on = g_hapticsRunning.load(std::memory_order_acquire);
+    if (on == g_outOpt.audioHaptics) return false;
+    AcquireSRWLockExclusive(&g_ioLock);
+    g_outOpt.audioHaptics = on;
+    ReleaseSRWLockExclusive(&g_ioLock);
+    return true;
+}
+
 // Writer thread only: copies the game's effects into g_outOpt when they
 // changed. Returns true when the next report differs because of it.
 static uint32_t g_gameSeqApplied = 0;
@@ -1132,6 +1391,7 @@ static void TunedWriterLoop() {
                                 g_lastRumbleTick.load(std::memory_order_relaxed),
                                 g_lastRumbleDuration.load(std::memory_order_relaxed));
         if (SyncGameOverlay()) gameDirty = true;
+        if (SyncHapticsFlag()) gameDirty = true;
 
         bool changed = !haveLast || gameDirty || !(out == last) || g_openCount.load(std::memory_order_relaxed) != lastOpen;
         if (changed && now - lastWrite >= uint64_t(g_tc.writeIntervalMs)) {
@@ -1152,6 +1412,7 @@ static DWORD WINAPI RumbleWriterThread(LPVOID) {
     LoadConfig();
     if (g_cfg.consoleReset) InstallConsoleResetHandler();
     if (HANDLE t = CreateThread(nullptr, 0, GameHookThread, nullptr, 0, nullptr)) CloseHandle(t);
+    if (HANDLE t = CreateThread(nullptr, 0, HapticsThread, nullptr, 0, nullptr)) CloseHandle(t); // returns at once with Mode=off
     if (g_profileTuned) TunedWriterLoop(); // returns at shutdown; the legacy loop below then exits immediately
     uint32_t lastPacked = 0xFFFFFFFFu;
     uint32_t lastOpen = g_openCount.load(std::memory_order_relaxed);
@@ -1164,9 +1425,10 @@ static DWORD WINAPI RumbleWriterThread(LPVOID) {
         if (g_cfg.stateLog) MaybeLogState(now, "legacy");
         // The game's effects changed: resend the current rumble with them, at most every 8 ms.
         if (SyncGameOverlay()) gameDue = true;
+        if (SyncHapticsFlag()) gameDue = true;
         bool gameSend = gameDue && now - lastGameSend >= 8;
         // After a reopen (WriteRetry), resend the last state once: the open only sent a reset.
-        bool reopened = g_cfg.writeRetry && (lastPacked != 0xFFFFFFFFu || g_outOpt.game.active) &&
+        bool reopened = g_cfg.writeRetry && (lastPacked != 0xFFFFFFFFu || g_outOpt.game.active || g_outOpt.audioHaptics) &&
                         g_openCount.load(std::memory_order_relaxed) != lastOpen;
         if (!pending && !reopened && !gameSend) {
             Sleep(2);

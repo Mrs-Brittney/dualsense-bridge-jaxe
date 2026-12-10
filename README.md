@@ -26,10 +26,12 @@ Open **x64 Native Tools Command Prompt** in the folder containing `DualSenseBrid
 cl /O2 /LD /EHsc /std:c++17 DualSenseBridge.cpp /Fe:DualSenseBridge.asi
 ```
 
+`cl` picks up `hid.lib`, `setupapi.lib` and `ole32.lib` from `#pragma comment(lib, ...)` lines in the source (if your setup ignores them, append `hid.lib setupapi.lib ole32.lib`).
+
 With mingw-w64 (any OS):
 
 ```sh
-x86_64-w64-mingw32-g++ -std=c++17 -O2 -Wall -Wextra -shared -o DualSenseBridge.asi DualSenseBridge.cpp -lhid -lsetupapi -static-libgcc -static-libstdc++
+x86_64-w64-mingw32-g++ -std=c++17 -O2 -Wall -Wextra -shared -o DualSenseBridge.asi DualSenseBridge.cpp -lhid -lsetupapi -lole32 -static-libgcc -static-libstdc++
 ```
 
 Host-side unit tests for the report builder (Linux/macOS/WSL, no Windows needed): `bash tests/run.sh`.
@@ -97,6 +99,30 @@ Signature for a new exe build: dump the title module (e.g. with x64dbg's *Scylla
 | `[GameHook] UseRvaHints`, `ApplyRva`, `SlotRva`, `ImageSize` | `1`, `0xC16250`, `0x65F1CF0`, `0xB06C200` | Hints for GTA6 Xbox 1.0.2.1 (exe blake3 `b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93`). |
 | `[GameHook] ChainJaxeHook` | `0` | Accept and call through a slot `JAXE_DS_TRIGGERS=1` already redirected. |
 | `[GameHook] ScanTimeoutSec` | `600` | Stop looking for the title image after this. |
+
+## Audio haptics (`[Haptics]`, prototype, off by default)
+
+Over USB the DualSense is also a 4-channel 48 kHz audio device: channels 1-2 go to the headset/speaker, channels 3-4 drive the left/right actuators. The pad plays channels 3-4 on the actuators only while output reports leave the rumble-emulation bits clear (common block byte 0, `0x01` compatible vibration and `0x02`; SDL documents `0x02` as "disable audio haptics" and sets it in every rumble packet). So with `Mode=synthetic` or `Mode=game`, once the stream is running:
+
+* our reports clear those two bits and send motors 0 (the trigger, lightbar and LED bytes are unchanged);
+* SDL's rumble calls still feed the bridge, but after one zero-rumble call (to end SDL's held rumble) they are not passed to SDL, as with `ExclusiveOutput=1`;
+* the game's rumble levels are rendered as actuator audio: the low-frequency motor as a ~45 Hz tone on the left actuator, the high-frequency motor as ~170 Hz on the right, plus short decaying bursts for detected shots (rising edges on the high-frequency motor) and impacts (a fast rise of the stronger motor), through a 4th-order Butterworth low-pass at `CutoffHz`.
+
+The endpoint is found by friendly name (`Endpoint`, default `Wireless Controller`) or exact `EndpointId`; every active render endpoint is logged once. Shared mode uses the Windows mix format (must be 4 channels, float32 or 16-bit); `Exclusive=1` asks for 4 ch / 48 kHz / 16-bit and falls back to shared. On Bluetooth (no audio over this path), with no matching endpoint, an unexpected format or a lost device, the stream stops, the bits come back, and the normal rumble path continues; the endpoint is retried every 5 s.
+
+`Mode=game` additionally logs where the title's haptics mixer is (`MixerSignature`, or the first bytes at `MixerRva`, default `0x4E59960`, from the hint VA `0x144E59960` with image base `0x140000000`). Nothing is patched; the game-audio ring has no producer yet, so it renders the synthetic signal.
+
+Coexistence: jaxe's own HID writer (only used when SDL3.dll is absent) sends `0x03` in byte 0 with every report and would switch the actuators back to rumble; keep SDL3.dll present when testing haptics. Unverified on hardware.
+
+| Key | Default | Effect |
+|---|---|---|
+| `[Haptics] Mode` | `off` | `off`, `synthetic` or `game`. |
+| `[Haptics] Endpoint` / `EndpointId` | `Wireless Controller` / empty | Which render endpoint. |
+| `[Haptics] Exclusive` | `0` | WASAPI exclusive mode. |
+| `[Haptics] Gain` | `100` | Percent, 0-200. |
+| `[Haptics] CutoffHz` | `1500` | Low-pass, 100-4000 Hz. |
+| `[Haptics] LatencyMs` | `20` | Target buffer, 10-100 ms. |
+| `[Haptics] MixerSignature` / `MixerRva` | empty / `0x4E59960` | `Mode=game` locate-and-log only. |
 
 ## Trigger encoder
 
