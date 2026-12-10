@@ -205,12 +205,124 @@ static void TestEncoder() {
     printf("trigger encoder: hand-computed vectors, range checks and round-trips\n");
 }
 
+// 5) [GameHook]: game effect decoding, overlay application, signatures, PE headers.
+static GameEffect GE(uint32_t target, int kind, std::initializer_list<int> v) {
+    GameEffect e; e.target = target; e.kind = kind; int i = 0; for (int x : v) e.v[i++] = BYTE(x); return e;
+}
+static void TestGameEffects() {
+    GameOverlay ov;
+    BYTE ref[11];
+    CHECK(ApplyGameEffect(ov, GE(3, 3, { 4, 6 }), GFX_LAYOUT_BYTES, true, true) == GFX_TRIGGER && ov.rtSet && !ov.ltSet, "R2 feedback accepted");
+    EncodeFeedback(ref, 4, 6); CHECK(memcmp(ov.rt, ref, 11) == 0, "R2 feedback = our encoder");
+    CHECK(ApplyGameEffect(ov, GE(2, 4, { 2, 6, 8 }), GFX_LAYOUT_BYTES, true, true) == GFX_TRIGGER && ov.ltSet, "L2 weapon accepted");
+    EncodeWeapon(ref, 2, 6, 8); CHECK(memcmp(ov.lt, ref, 11) == 0, "L2 weapon = our encoder");
+    CHECK(Eq(ov.lt, { 0x25, 0x44, 0x00, 0x07, 0, 0, 0, 0, 0, 0, 0 }), "L2 weapon bytes");
+    BYTE before[11]; memcpy(before, ov.lt, 11);
+    CHECK(ApplyGameEffect(ov, GE(2, 4, { 1, 6, 8 }), GFX_LAYOUT_BYTES, true, true) == GFX_REFUSED && memcmp(ov.lt, before, 11) == 0, "refused weapon keeps previous");
+    CHECK(ApplyGameEffect(ov, GE(2, 6, {}), GFX_LAYOUT_BYTES, true, true) == GFX_UNKNOWN, "unknown kind");
+    CHECK(ApplyGameEffect(ov, GE(3, 5, { 3, 5, 40 }), GFX_LAYOUT_BYTES, true, true) == GFX_TRIGGER && ov.rt[0] == 0x26 && ov.rt[9] == 40, "R2 vibration");
+    CHECK(ApplyGameEffect(ov, GE(3, 8, { 1, 7, 2, 8 }), GFX_LAYOUT_BYTES, true, true) == GFX_TRIGGER, "slope");
+    EncodeSlope(ref, 1, 7, 2, 8); CHECK(memcmp(ov.rt, ref, 11) == 0, "slope = our encoder");
+    CHECK(ApplyGameEffect(ov, GE(3, 7, { 0, 1, 2, 3, 4, 5, 6, 7, 8, 8 }), GFX_LAYOUT_BYTES, true, true) == GFX_TRIGGER, "multi feedback");
+    CHECK(ApplyGameEffect(ov, GE(3, 9, { 30, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5 }), GFX_LAYOUT_BYTES, true, true) == GFX_TRIGGER && ov.rt[9] == 30, "multi vibration");
+    CHECK(ApplyGameEffect(ov, GE(3, 2, {}), GFX_LAYOUT_BYTES, true, true) == GFX_TRIGGER && Eq(ov.rt, { 0x05, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }), "off");
+    CHECK(ApplyGameEffect(ov, GE(4, 1, { 200, 10, 30 }), GFX_LAYOUT_BYTES, true, true) == GFX_LIGHT && ov.lightSet && ov.rgb[0] == 200 && ov.rgb[2] == 30, "light set");
+    CHECK(ApplyGameEffect(ov, GE(4, 2, {}), GFX_LAYOUT_BYTES, true, true) == GFX_LIGHT && !ov.lightSet, "light reset");
+    GameOverlay off;
+    CHECK(ApplyGameEffect(off, GE(3, 3, { 4, 6 }), GFX_LAYOUT_BYTES, false, true) == GFX_IGNORED && !off.rtSet, "triggers flag off -> ignored");
+    CHECK(ApplyGameEffect(off, GE(4, 1, { 1, 2, 3 }), GFX_LAYOUT_BYTES, true, false) == GFX_IGNORED && !off.lightSet, "light flag off -> ignored");
+    CHECK(ApplyGameEffect(off, GE(9, 1, {}), GFX_LAYOUT_BYTES, true, true) == GFX_UNKNOWN, "unknown target");
+
+    // Layout=floats: side at +8 (0 = L2), three f32 parameters.
+    auto GF = [](uint32_t side, int kind, float a, float b, float c) {
+        GameEffect e; e.target = side; e.kind = kind; float f[3] = { a, b, c }; memcpy(e.v, f, 12); return e;
+    };
+    GameOverlay fl;
+    CHECK(ApplyGameEffect(fl, GF(1, 7, 0.3f, 0.0f, 1.0f), GFX_LAYOUT_FLOATS, true, true) == GFX_TRIGGER && fl.rtSet && !fl.ltSet, "floats: feedback on R2");
+    EncodeFeedback(ref, 3, 8); CHECK(memcmp(fl.rt, ref, 11) == 0, "floats: feedback zone 3 level 8");
+    CHECK(ApplyGameEffect(fl, GF(0, 6, 0.25f, 0.6f, 0.5f), GFX_LAYOUT_FLOATS, true, true) == GFX_TRIGGER && fl.ltSet, "floats: weapon on L2");
+    EncodeWeapon(ref, 2, 6, 4); CHECK(memcmp(fl.lt, ref, 11) == 0, "floats: weapon 2-6 level 4");
+    CHECK(ApplyGameEffect(fl, GF(1, 4, 0.0f, 30.0f, 0.75f), GFX_LAYOUT_FLOATS, true, true) == GFX_TRIGGER && fl.rt[0] == 0x26 && fl.rt[9] == 30, "floats: vibration 30 Hz");
+    CHECK(ApplyGameEffect(fl, GF(1, 3, 0.2f, 0.8f, 1.0f), GFX_LAYOUT_FLOATS, true, true) == GFX_TRIGGER, "floats: slope");
+    EncodeSlope(ref, 2, 8, 1, 8); CHECK(memcmp(fl.rt, ref, 11) == 0, "floats: slope 2-8 1->8");
+    CHECK(ApplyGameEffect(fl, GF(1, 0, 0.5f, 0, 0), GFX_LAYOUT_FLOATS, true, true) == GFX_TRIGGER && fl.rt[0] == 0x26, "floats: rumble level");
+    memcpy(before, fl.rt, 11);
+    CHECK(ApplyGameEffect(fl, GF(1, 0, 0.0f, 0, 0), GFX_LAYOUT_FLOATS, true, true) == GFX_IGNORED && memcmp(fl.rt, before, 11) == 0, "floats: zero level = no change");
+    CHECK(ApplyGameEffect(fl, GF(1, 7, 2.0f, 0, 1.0f), GFX_LAYOUT_FLOATS, true, true) == GFX_REFUSED && memcmp(fl.rt, before, 11) == 0, "floats: out-of-range refused");
+    float nan = __builtin_nanf("");
+    CHECK(ApplyGameEffect(fl, GF(1, 7, nan, 0, 1.0f), GFX_LAYOUT_FLOATS, true, true) == GFX_REFUSED, "floats: NaN refused");
+    CHECK(ApplyGameEffect(fl, GF(1, 2, 0, 0, 0), GFX_LAYOUT_FLOATS, true, true) == GFX_TRIGGER && fl.rt[0] == 0x05, "floats: off");
+    CHECK(ApplyGameEffect(fl, GF(1, 99, 0, 0, 0), GFX_LAYOUT_FLOATS, true, true) == GFX_UNKNOWN, "floats: unknown kind");
+    CHECK(ApplyGameEffect(fl, GF(1, 7, 0.3f, 0, 1.0f), GFX_LAYOUT_FLOATS, false, true) == GFX_IGNORED, "floats: triggers flag off");
+
+    // Overlay inactive: byte-identical legacy report (USB) for every motor pair sampled.
+    OutputOptions o0; o0.game = ov; o0.game.active = false;
+    int diffs = 0;
+    for (int l = 0; l < 256; l += 3) for (int r = 0; r < 256; r += 5) {
+        BYTE a[DS_MAX_REPORT_LEN], b[DS_MAX_REPORT_LEN];
+        BuildLegacyReport(a, false, BYTE(l), BYTE(r), l == 0 && r == 0, 0, nullptr);
+        BuildLegacyReport(b, false, BYTE(l), BYTE(r), l == 0 && r == 0, 0, &o0);
+        if (memcmp(a, b, DS_USB_REPORT_LEN) != 0) ++diffs;
+    }
+    CHECK(diffs == 0, "inactive overlay leaves legacy bytes alone");
+
+    // Active overlay: game blocks and colour land at the documented offsets; motors untouched.
+    OutputOptions o1; o1.game = GameOverlay(); o1.game.active = true;
+    EncodeFeedback(o1.game.rt, 2, 5); o1.game.rtSet = true;
+    o1.game.lightSet = true; o1.game.rgb[0] = 9; o1.game.rgb[1] = 8; o1.game.rgb[2] = 7; o1.game.playerLeds = 0x1F;
+    BYTE rep[DS_MAX_REPORT_LEN];
+    BuildLegacyReport(rep, false, 30, 200, false, 0, &o1);
+    CHECK(rep[3] == 200 && rep[4] == 30 && memcmp(rep + 11, o1.game.rt, 11) == 0, "game R2 block at offset 11, motors kept");
+    BYTE legacyLt[DS_MAX_REPORT_LEN]; BuildLegacyReport(legacyLt, false, 30, 200, false);
+    CHECK(memcmp(rep + 22, legacyLt + 22, 11) == 0, "L2 not set by game -> legacy L2 block");
+    CHECK(rep[2] == 0x14 && rep[44] == 0x1F && rep[45] == 9 && rep[46] == 8 && rep[47] == 7, "game colour + player LEDs");
+    // Idle rumble (reset build) still carries the game's state.
+    BuildLegacyReport(rep, false, 0, 0, true, 0, &o1);
+    CHECK(memcmp(rep + 11, o1.game.rt, 11) == 0 && rep[45] == 9 && rep[40] == 0x02, "game state survives the idle reset build");
+    // Bluetooth: same common block at offset 3, CRC valid.
+    BYTE bt[DS_MAX_REPORT_LEN]; BuildLegacyReport(bt, true, 30, 200, false, 3, &o1);
+    BYTE usb[DS_MAX_REPORT_LEN]; BuildLegacyReport(usb, false, 30, 200, false, 0, &o1);
+    uint32_t crc; memcpy(&crc, bt + 74, 4);
+    CHECK(memcmp(bt + 3, usb + 1, 47) == 0 && crc == ComputeBtCrc32(bt, 74), "BT overlay block + CRC");
+
+    // SDL_SendGamepadEffect PS5 payload.
+    BYTE d[47] = {}; d[0] = 0x04; d[1] = 0x04; EncodeVibration(d + 10, 2, 6, 25); d[44] = 1; d[45] = 2; d[46] = 3;
+    GameOverlay s;
+    CHECK(ApplySdlPs5Effect(s, d, 47, true, true) == 5 && s.rtSet && !s.ltSet && memcmp(s.rt, d + 10, 11) == 0 && s.rgb[2] == 3, "SDL PS5 payload");
+    CHECK(ApplySdlPs5Effect(s, d, 46, true, true) == 0, "short SDL payload ignored");
+
+    // Signatures.
+    int16_t pat[64];
+    CHECK(ParsePattern("48 8B ?? 05 ? C3", pat, 64) == 6 && pat[2] == -1 && pat[4] == -1 && pat[5] == 0xC3, "pattern parse");
+    CHECK(ParsePattern("48 8G", pat, 64) == 0 && ParsePattern("", pat, 64) == 0, "bad pattern rejected");
+    BYTE mem[] = { 0x90, 0x48, 0x8B, 0x11, 0x05, 0x00, 0xC3, 0x48, 0x8B, 0x22, 0x05, 0x01, 0xC3, 0x48 };
+    size_t offs[4]; ParsePattern("48 8B ?? 05 ? C3", pat, 64);
+    CHECK(FindPattern(mem, sizeof(mem), pat, 6, offs, 4) == 2 && offs[0] == 1 && offs[1] == 7, "pattern find (2 matches)");
+
+    // PE32+ headers.
+    std::vector<BYTE> img(0x400, 0);
+    img[0] = 'M'; img[1] = 'Z'; uint32_t lf = 0x80; memcpy(&img[0x3C], &lf, 4);
+    memcpy(&img[0x80], "PE\0\0", 4); uint16_t m = 0x8664, ns = 2, os = 240, mg = 0x20B;
+    memcpy(&img[0x84], &m, 2); memcpy(&img[0x86], &ns, 2); memcpy(&img[0x94], &os, 2); memcpy(&img[0x98], &mg, 2);
+    uint32_t soi = 0xB06C200; memcpy(&img[0x98 + 56], &soi, 4);
+    size_t so = 0x98 + 240;
+    auto sec = [&](int i, const char* nm, uint32_t va, uint32_t vs, uint32_t ch) {
+        memcpy(&img[so + i * 40], nm, strlen(nm)); memcpy(&img[so + i * 40 + 8], &vs, 4); memcpy(&img[so + i * 40 + 12], &va, 4); memcpy(&img[so + i * 40 + 36], &ch, 4);
+    };
+    sec(0, ".text", 0x1000, 0x2000000, 0x60000020); sec(1, ".rdata", 0x3000000, 0x4000000, 0x40000040);
+    PeView pe;
+    CHECK(ParsePe64(img.data(), img.size(), &pe) && pe.sizeOfImage == 0xB06C200 && pe.nsec == 2, "PE parse");
+    CHECK(pe.Exec(0xC16250) && !pe.Exec(0x65F1CF0) && pe.Data(0x65F1CF0, 8) && !pe.Data(0xC16250), "PE section checks");
+    img[0x84] = 0x4C; CHECK(!ParsePe64(img.data(), img.size(), &pe), "non-x64 rejected");
+}
+
 int main() {
     TestLegacyUsbIdentical();
     TestBluetoothFraming();
     TestOutputOptions();
     TestRateGate();
     TestEncoder();
+    TestGameEffects();
     if (g_fails) { printf("FAILED: %d checks, %d failed\n", g_checks, g_fails); return 1; }
     printf("ALL PASS: %d checks, 0 failed\n", g_checks);
     return 0;

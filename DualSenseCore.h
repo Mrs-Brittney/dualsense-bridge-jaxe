@@ -68,12 +68,22 @@ static void SealOutputReport(BYTE* report, bool bluetooth) {
     memcpy(&report[DS_BT_CRC_OFFSET], &crc, sizeof(crc));
 }
 
-// Legacy report: the original bridge's mapping (USB bytes unchanged).
-// `report` must hold DS_MAX_REPORT_LEN bytes; returns the length to write.
 // --- Output options (ini) applied on top of a built report ---
 // All defaults leave the report exactly as built.
+
+// The game's own effects ([GameHook]); inactive by default.
+struct GameOverlay {
+    bool active = false;          // false: the report is left exactly as built
+    bool rtSet = false, ltSet = false; // the game has set this trigger at least once
+    BYTE rt[11] = {}, lt[11] = {};
+    bool lightSet = false;        // the game's own lightbar colour is in effect
+    BYTE rgb[3] = {};
+    BYTE playerLeds = 0x04;       // player-LED byte sent with the game's colour
+};
+
 struct OutputOptions {
     bool lightbarOff = false; // [Lightbar] Mode=off: RGB 0,0,0 instead of the rumble colour
+    GameOverlay game;
 };
 
 // `c` is the common block (report + offset); `lightReset` is the builder's
@@ -83,8 +93,22 @@ static void ApplyOutputOptions(BYTE* c, bool lightReset, const OutputOptions* op
     if (opt->lightbarOff && !lightReset) {
         c[44] = 0; c[45] = 0; c[46] = 0; // lightbar red/green/blue
     }
+    const GameOverlay& g = opt->game;
+    if (!g.active) return;
+    // The game's trigger blocks replace the rumble-derived ones (valid_flag0
+    // bits 0x04 R2 / 0x08 L2 are already set by the builders; OR keeps them).
+    if (g.rtSet) { memcpy(c + 10, g.rt, 11); c[0] |= 0x04; }
+    if (g.ltSet) { memcpy(c + 21, g.lt, 11); c[0] |= 0x08; }
+    if (g.lightSet) {
+        c[1] |= 0x04 | 0x10;          // lightbar + player LEDs valid
+        c[39] = 0x02; c[41] = 0x02; c[42] = 0x00; // same setup bytes as the legacy colour
+        c[43] = g.playerLeds;
+        c[44] = g.rgb[0]; c[45] = g.rgb[1]; c[46] = g.rgb[2];
+    }
 }
 
+// Legacy report: the original bridge's mapping (USB bytes unchanged).
+// `report` must hold DS_MAX_REPORT_LEN bytes; returns the length to write.
 static uint32_t BuildLegacyReport(BYTE* report, bool bluetooth, BYTE leftMotor, BYTE rightMotor, bool resetAll, BYTE btSeq = 0,
                                   const OutputOptions* opt = nullptr) {
     uint32_t reportLen = 0;
@@ -264,3 +288,221 @@ struct RateGate {
         return true;
     }
 };
+
+// --- The game's effect objects -> report blocks ([GameHook]) ---
+// The title hands a list `{ object pointer array, u32 count }` to one pad
+// "apply" method per frame. Every object starts with a vtable whose entry 1
+// returns the effect kind (i32), has a u32 at +8 and parameters from +0x10.
+// What the +8 word and the parameters mean is not settled; two readings exist
+// and [GameHook] Layout picks one (LogEffects=1 dumps the raw objects so the
+// PC run can decide, see README):
+//
+//  Layout=bytes  +8 = target (2 = L2, 3 = R2, 4 = lightbar); parameters are
+//      bytes in the public PS5 trigger-effect parameter order. Trigger kinds:
+//      2 off, 3 feedback (position, strength), 4 weapon (start, end,
+//      strength), 5 vibration (position, amplitude, frequency), 7 multi-
+//      position feedback (10 strengths), 8 slope (start, end, start strength,
+//      end strength), 9 multi-position vibration (frequency, 10 amplitudes).
+//      Lightbar kinds: 1 set colour (r, g, b), 2 reset.
+//  Layout=floats +8 = side (0 = L2, anything else = R2); parameters are three
+//      f32 (start, end-or-frequency, strength) on a 0..1 travel/strength
+//      scale. Kinds: 2 off, 0 = trigger rumble level (f32 0..1), 10 = the same
+//      as a byte (0..255), 3 slope, 4 / 68 vibration, 6 / 59 weapon, any other
+//      known kind (1, 7, 8, 9, 11, 79) resistance. No lightbar in this layout.
+// Every value goes through our own range-checked encoder; anything out of
+// range is refused and the previous effect kept.
+constexpr uint32_t GFX_TARGET_L2 = 2, GFX_TARGET_R2 = 3, GFX_TARGET_LIGHT = 4;
+constexpr int GFX_LAYOUT_BYTES = 0, GFX_LAYOUT_FLOATS = 1;
+
+struct GameEffect {
+    uint32_t target = 0; // the u32 at +8
+    int      kind = 0;   // vtable entry 1
+    BYTE     v[16] = {}; // bytes from +0x10
+};
+
+enum GameEffectResult { GFX_IGNORED = 0, GFX_TRIGGER = 1, GFX_LIGHT = 2, GFX_REFUSED = -1, GFX_UNKNOWN = -2 };
+
+// Layout=bytes: one trigger effect into `out`. False (out untouched) for an
+// unknown kind or a parameter the encoder refuses.
+static inline bool EncodeGameTrigger(BYTE out[11], int kind, const BYTE* v) {
+    switch (kind) {
+    case 2: EncodeOff(out); return true;
+    case 3: return EncodeFeedback(out, v[0], v[1]);
+    case 4: return EncodeWeapon(out, v[0], v[1], v[2]);
+    case 5: return EncodeVibration(out, v[0], v[1], v[2]);
+    case 7: return EncodeMultiFeedback(out, v);
+    case 8: return EncodeSlope(out, v[0], v[1], v[2], v[3]);
+    case 9: return EncodeMultiVibration(out, v[0], v + 1);
+    default: return false;
+    }
+}
+
+static inline bool KnownTriggerKind(int k) { return k == 2 || k == 3 || k == 4 || k == 5 || k == 7 || k == 8 || k == 9; }
+
+// Layout=floats helpers: 0..1 travel -> zone 0-9, 0..1 strength -> level 0-8.
+static inline bool Unit(float f) { return f == f && f >= -0.001f && f <= 1.001f; } // finite, in 0..1
+static inline int ZoneFrom01(float f) { int z = int(f * 10.0f); return z < 0 ? 0 : (z > 9 ? 9 : z); }
+static inline int LevelFrom01(float f) { int l = int(f * 8.0f + 0.5f); return l < 0 ? 0 : (l > 8 ? 8 : l); }
+
+static inline bool KnownFloatKind(int k) {
+    switch (k) { case 0: case 1: case 2: case 3: case 4: case 6: case 7: case 8: case 9: case 10: case 11: case 59: case 68: case 79: return true; }
+    return false;
+}
+
+// Layout=floats: one trigger effect into `out`. Returns 1 = encoded, 0 = no
+// effect to apply (a zero rumble level), -1 = refused (out untouched).
+static inline int EncodeFloatTrigger(BYTE out[11], int kind, const BYTE* v) {
+    float f[3]; memcpy(f, v, sizeof(f));
+    if (kind == 2) { EncodeOff(out); return 1; }
+    if (kind == 0 || kind == 10) {
+        float level = (kind == 10) ? float(v[0]) / 255.0f : f[0];
+        if (!Unit(level)) return -1;
+        if (level <= 0.0f) return 0;
+        int amp = LevelFrom01(level); if (amp < 1) amp = 1;
+        return EncodeVibration(out, 0, amp, 30 + int(level * 40.0f + 0.5f)) ? 1 : -1;
+    }
+    if (!Unit(f[0]) || !Unit(f[2]) || !(f[1] == f[1]) || f[1] < 0.0f || f[1] > 255.0f) return -1;
+    int start = ZoneFrom01(f[0]), level = LevelFrom01(f[2]);
+    float endF = (f[1] > 0.0f && f[1] <= 1.001f) ? f[1] : 1.0f;
+    int end = ZoneFrom01(endF);
+    if (level == 0) { EncodeOff(out); return 1; }
+    switch (kind) {
+    case 3: { // slope: none before start, ramp 1 -> level up to end
+        if (start > 8) start = 8;
+        if (end <= start) end = start + 1;
+        return EncodeSlope(out, start, end, 1, level) ? 1 : -1;
+    }
+    case 4: case 68: { // vibration; a frequency rides in the second value when > 1
+        int freq = (f[1] > 1.0f) ? int(f[1] + 0.5f) : 40;
+        return EncodeVibration(out, start, level, freq) ? 1 : -1;
+    }
+    case 6: case 59: { // weapon: start 2-7, end start+1..8
+        start = start < 2 ? 2 : (start > 7 ? 7 : start);
+        end = end <= start ? start + 1 : (end > 8 ? 8 : end);
+        return EncodeWeapon(out, start, end, level) ? 1 : -1;
+    }
+    default:
+        if (!KnownFloatKind(kind)) return -1;
+        return EncodeFeedback(out, start, level) ? 1 : -1;
+    }
+}
+
+// Folds one effect into the overlay. `triggers` / `light` gate the two features.
+static inline int ApplyGameEffect(GameOverlay& ov, const GameEffect& e, int layout, bool triggers, bool light) {
+    if (layout == GFX_LAYOUT_FLOATS) {
+        if (!triggers) return GFX_IGNORED;
+        if (!KnownFloatKind(e.kind)) return GFX_UNKNOWN;
+        BYTE blk[11];
+        int r = EncodeFloatTrigger(blk, e.kind, e.v);
+        if (r < 0) return GFX_REFUSED;
+        if (r == 0) return GFX_IGNORED;
+        if (e.target != 0) { memcpy(ov.rt, blk, 11); ov.rtSet = true; }
+        else               { memcpy(ov.lt, blk, 11); ov.ltSet = true; }
+        return GFX_TRIGGER;
+    }
+    if (e.target == GFX_TARGET_L2 || e.target == GFX_TARGET_R2) {
+        if (!triggers) return GFX_IGNORED;
+        if (!KnownTriggerKind(e.kind)) return GFX_UNKNOWN;
+        BYTE blk[11];
+        if (!EncodeGameTrigger(blk, e.kind, e.v)) return GFX_REFUSED; // keep the previous effect
+        if (e.target == GFX_TARGET_R2) { memcpy(ov.rt, blk, 11); ov.rtSet = true; }
+        else                           { memcpy(ov.lt, blk, 11); ov.ltSet = true; }
+        return GFX_TRIGGER;
+    }
+    if (e.target == GFX_TARGET_LIGHT) {
+        if (!light) return GFX_IGNORED;
+        if (e.kind == 1) { ov.rgb[0] = e.v[0]; ov.rgb[1] = e.v[1]; ov.rgb[2] = e.v[2]; ov.lightSet = true; return GFX_LIGHT; }
+        if (e.kind == 2) { ov.lightSet = false; return GFX_LIGHT; } // back to the bridge's own colour
+        return GFX_UNKNOWN;
+    }
+    return GFX_UNKNOWN;
+}
+
+// SDL_SendGamepadEffect payload for a PS5 pad (SDL's DS5EffectsState_t, i.e.
+// the output report's common block without the report id): picks out the
+// trigger blocks and the lightbar colour the caller enabled. Returns a bit mask
+// of what it found (1 = R2, 2 = L2, 4 = lightbar).
+static inline int ApplySdlPs5Effect(GameOverlay& ov, const BYTE* d, size_t n, bool triggers, bool light) {
+    if (!d || n < 47) return 0;
+    int got = 0;
+    if (triggers && (d[0] & 0x04)) { memcpy(ov.rt, d + 10, 11); ov.rtSet = true; got |= 1; }
+    if (triggers && (d[0] & 0x08)) { memcpy(ov.lt, d + 21, 11); ov.ltSet = true; got |= 2; }
+    if (light && (d[1] & 0x04)) { ov.rgb[0] = d[44]; ov.rgb[1] = d[45]; ov.rgb[2] = d[46]; ov.lightSet = true; got |= 4; }
+    return got;
+}
+
+// --- Byte signatures ("48 8B 05 ?? ?? ?? ??"): parse and search ---
+// Returns the number of pattern bytes (0 = empty or malformed); `pat` gets
+// 0-255 or -1 for a wildcard (`?` or `??`).
+static inline int ParsePattern(const char* s, int16_t* pat, int maxLen) {
+    int n = 0;
+    auto hex = [](char ch) -> int {
+        if (ch >= '0' && ch <= '9') return ch - '0';
+        if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
+        if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
+        return -1;
+    };
+    while (s && *s) {
+        if (*s == ' ' || *s == '\t' || *s == ',') { ++s; continue; }
+        if (n >= maxLen) return 0;
+        if (*s == '?') { pat[n++] = -1; ++s; if (*s == '?') ++s; continue; }
+        int hi = hex(s[0]), lo = hex(s[1]);
+        if (hi < 0 || lo < 0) return 0;
+        pat[n++] = int16_t(hi * 16 + lo);
+        s += 2;
+    }
+    return n;
+}
+
+// Counts matches of `pat` in data[0..n); the first up to `maxOut` offsets go to `out`.
+static inline int FindPattern(const BYTE* data, size_t n, const int16_t* pat, int patLen, size_t* out, int maxOut) {
+    if (patLen <= 0 || size_t(patLen) > n) return 0;
+    int count = 0;
+    for (size_t i = 0; i + size_t(patLen) <= n; ++i) {
+        int k = 0;
+        while (k < patLen && (pat[k] < 0 || data[i + k] == BYTE(pat[k]))) ++k;
+        if (k == patLen) { if (count < maxOut) out[count] = i; ++count; }
+    }
+    return count;
+}
+
+// --- In-memory PE32+ headers ---
+struct PeView {
+    uint32_t sizeOfImage = 0;
+    int      nsec = 0;
+    struct Sec { uint32_t va = 0, vsize = 0, ch = 0; char name[9] = {}; } sec[48];
+    bool Exec(uint64_t rva, uint64_t len = 1) const {
+        for (int i = 0; i < nsec; ++i)
+            if ((sec[i].ch & 0x20000000u) && rva >= sec[i].va && rva + len <= uint64_t(sec[i].va) + sec[i].vsize) return true;
+        return false;
+    }
+    bool Data(uint64_t rva, uint64_t len = 1) const { // inside a non-executable section
+        for (int i = 0; i < nsec; ++i)
+            if (!(sec[i].ch & 0x20000000u) && rva >= sec[i].va && rva + len <= uint64_t(sec[i].va) + sec[i].vsize) return true;
+        return false;
+    }
+};
+
+// Parses the headers of a mapped x64 image from its first `avail` bytes.
+static inline bool ParsePe64(const BYTE* h, size_t avail, PeView* pe) {
+    if (avail < 0x40 || h[0] != 'M' || h[1] != 'Z') return false;
+    uint32_t lfanew; memcpy(&lfanew, h + 0x3C, 4);
+    if (lfanew < 0x40 || size_t(lfanew) + 24 + 112 > avail) return false;
+    const BYTE* nt = h + lfanew;
+    if (nt[0] != 'P' || nt[1] != 'E' || nt[2] || nt[3]) return false;
+    uint16_t machine, nsec, optSize, magic;
+    memcpy(&machine, nt + 4, 2); memcpy(&nsec, nt + 6, 2); memcpy(&optSize, nt + 20, 2);
+    memcpy(&magic, nt + 24, 2);
+    if (machine != 0x8664 || magic != 0x20B || optSize < 112) return false;
+    memcpy(&pe->sizeOfImage, nt + 24 + 56, 4);
+    size_t secOff = size_t(lfanew) + 24 + optSize;
+    if (nsec > 48 || secOff + size_t(nsec) * 40 > avail) return false;
+    pe->nsec = nsec;
+    for (int i = 0; i < nsec; ++i) {
+        const BYTE* s = h + secOff + size_t(i) * 40;
+        memcpy(pe->sec[i].name, s, 8); pe->sec[i].name[8] = 0;
+        memcpy(&pe->sec[i].vsize, s + 8, 4); memcpy(&pe->sec[i].va, s + 12, 4); memcpy(&pe->sec[i].ch, s + 36, 4);
+    }
+    return pe->sizeOfImage != 0;
+}
+

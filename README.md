@@ -45,6 +45,34 @@ Put `DualSenseBridge.ini` next to `DualSenseBridge.asi` (the path comes from the
 | `[Lightbar] Mode` | `legacy` | `off` keeps the lightbar dark (RGB 0,0,0; player LED unchanged). Changes only the three RGB bytes. |
 | `[Debug] StateLog` | `0` | `1` writes a throttled one-line state dump (`state t=... L= R= L2= R2= rt= lt= rgb= ok= fail=`, taken from the last report actually written) `StateLogHz` (1-10, default 4) times per second, capped at `StateLogMaxLines` (default 20000) per session. |
 
+## The game's own effects (`[GameHook]`, off by default)
+
+With `[GameHook] Triggers=1` and/or `Lightbar=1` the bridge uses the effects the game itself asks for instead of guessing from rumble. Two routes, both feeding the same writer and our own encoder:
+
+1. **SDL calls** (`Sdl=1`): `SDL_SendGamepadEffect` / `SDL_SendJoystickEffect` (47-byte PS5 effect block: trigger blocks if its enable bits `0x04`/`0x08` are set, colour if `0x04` in the second byte) and `SDL_SetGamepadLED` / `SDL_SetJoystickLED`, hooked through `GetProcAddress` and the import tables like `SDL_RumbleGamepad`. jaxe v2026.12.09.3 does not call any of them (of the SDL output functions its SDL layer resolves only `SDL_RumbleGamepad`), so this route is for other hosts or later jaxe builds.
+2. **Title hook** (`TitleHook=1`), the route that works with jaxe today. A worker thread finds the title image (a committed PE32+ mapping that is not a loader module, `SizeOfImage` = `ImageSize`), locates the pad-apply method by `ApplySignature` (exactly one match required) or, without one, the `ApplyRva` hint for GTA6 Xbox 1.0.2.1, checks that the vtable slot (`SlotRva`, or the only data slot holding that pointer) really holds it, and swaps that one pointer with `InterlockedCompareExchangePointer`. The hook calls the original, then reads the effect list `{objects, count}`: every pointer is checked with `VirtualQuery`, the vtable must be data in the image and the kind getter (vtable entry 1) code in the image. The slot is the only game memory the bridge writes; it is put back on `FreeLibrary`. Nothing runs under the loader lock.
+
+How the effect objects are read is set by `Layout` (`bytes`: target 2 = L2 / 3 = R2 / 4 = lightbar at `+8` and byte parameters; `floats`: side at `+8`, three `f32` parameters). The two readings come from different sources and are **not yet confirmed on hardware**: run once with `LogEffects=1` (and `Triggers=0`, so nothing changes) and look at the `fx kind=... w8=... v=... f=...` lines in `DualSenseBridge.log`. If `w8` is 2/3/4 and `v` holds small integers, keep `bytes`; if `w8` is 0/1 and `f=` shows values between 0 and 1, use `floats`.
+
+Game trigger blocks replace the rumble-derived ones per trigger once the game has sent one; the game's colour replaces ours until it resets it (then the `[Lightbar] Mode` behaviour applies). If nothing is found, everything falls back to the rumble-derived output and the log says why (`GameHook: ...`). A rumble-pattern fallback for the wanted-level flashing was left out: rumble carries no police or wanted information, and the flashing has no rumble signature that could be told apart from sirens, engines or gunfire.
+
+Signature for a new exe build: dump the title module (e.g. with x64dbg's *Scylla* or `procdump -ma` of `jaxe.exe`, then cut the image range from the `GameHook: title image at 0x... size 0x...` log line), find the apply method (the old RVA in the 1.0.2.1 image is `0xC16250`), take 24-32 bytes from its start, wildcard (`??`) every RIP-relative displacement and immediate address, check it matches exactly once in the new image, and put it in `ApplySignature` (with `ApplySignatureOffset` if the pattern does not start at the function).
+
+**Coexistence with jaxe.** With SDL3.dll in jaxe's `bin` folder (the default), SDL owns the pad and sends rumble packets (`SDL_RumbleGamepad`, every change and again every second while rumbling); those set only the motor bits (plus SDL's "disable audio haptics" bit), not the trigger or lightbar bits, so our trigger and lightbar bytes stay in effect. jaxe's own HID writer (which is what `JAXE_DS_TRIGGERS=1` / `JAXE_DS_LIGHTBAR` feed) only runs when SDL3.dll is missing; then it writes rumble, triggers and lightbar on every change and our reports alternate with it, and our rumble hooks see no rumble. The bridge logs a `Coexistence:` line 15 s after start with what it found. `JAXE_DS_TRIGGERS=1` swaps the same vtable slot: leave it unset with `TitleHook=1` (or set `ChainJaxeHook=1` to call through jaxe's hook). `[General] ExclusiveOutput=1` makes the bridge the only writer by not forwarding SDL's rumble (and, with `Sdl=1`, effect/LED) calls.
+
+| Key | Default | Effect |
+|---|---|---|
+| `[General] ExclusiveOutput` | `0` | `1` = SDL's rumble packets are not sent (the bridge reports success to jaxe and writes the motors itself). |
+| `[GameHook] Triggers` / `Lightbar` | `0` / `0` | Use the game's trigger effects / lightbar colour. |
+| `[GameHook] PlayerLeds` | `4` | Player-LED byte sent with the game's colour. |
+| `[GameHook] Sdl` / `TitleHook` | `1` / `1` | The two routes above (only active when `Triggers`, `Lightbar` or `LogEffects` is on). |
+| `[GameHook] LogEffects` | `0` | Log distinct raw effect objects (max 400 lines). |
+| `[GameHook] Layout` | `bytes` | `bytes` or `floats`, see above. |
+| `[GameHook] ApplySignature` / `ApplySignatureOffset` | empty / `0` | Byte pattern for the apply method. |
+| `[GameHook] UseRvaHints`, `ApplyRva`, `SlotRva`, `ImageSize` | `1`, `0xC16250`, `0x65F1CF0`, `0xB06C200` | Hints for GTA6 Xbox 1.0.2.1 (exe blake3 `b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93`). |
+| `[GameHook] ChainJaxeHook` | `0` | Accept and call through a slot `JAXE_DS_TRIGGERS=1` already redirected. |
+| `[GameHook] ScanTimeoutSec` | `600` | Stop looking for the title image after this. |
+
 ## Trigger encoder
 
 `DualSenseCore.h` has our own encoder for the six zone-based adaptive-trigger modes, written from the public DualSense output-report layout: feedback, weapon, vibration, multi-position feedback, slope feedback and multi-position vibration (`0x21` feedback, `0x25` weapon, `0x26` vibration; `0x05` off). Each encoder range-checks its arguments and refuses (returns false and keeps the previous effect) rather than clamping. Hand-computed test vectors are in `tests/core_tests.cpp`. The legacy mapping does not use it; the game-effect hook and the tuned profile do.

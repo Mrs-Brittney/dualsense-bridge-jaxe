@@ -8,6 +8,8 @@
 #include <cstdint>
 #include <cstdarg>
 #include <cstdio>
+#include <cstdlib>
+#include <cwchar>
 #include <cstring>
 #include <atomic>
 
@@ -149,12 +151,81 @@ struct BridgeConfig {
     int stateLogMaxLines = 20000; // [Debug] StateLogMaxLines per session
 };
 static BridgeConfig  g_cfg;
-static OutputOptions g_outOpt; // built from g_cfg in LoadConfig; read by the writer thread only
+static OutputOptions g_outOpt; // built from g_cfg in LoadConfig; written by the writer thread under g_ioLock
 
 static int ReadIniInt(const wchar_t* section, const wchar_t* key, int def, int lo, int hi) {
     if (!g_iniFound) return def;
     int v = int(GetPrivateProfileIntW(section, key, def, g_iniPath));
     return v < lo ? lo : (v > hi ? hi : v);
+}
+
+// [GameHook]: the game's own trigger effects and lightbar. Everything off by default.
+struct GameHookConfig {
+    int      triggers     = 0;          // Triggers: game trigger effects replace the rumble-derived ones
+    int      lightbar     = 0;          // Lightbar: game lightbar colour (+ PlayerLeds) replaces ours
+    int      playerLeds   = 0x04;       // PlayerLeds: player-LED byte sent with the game's colour (0-31)
+    int      sdl          = 1;          // Sdl: read SDL_SendGamepadEffect / SDL_SetGamepadLED calls
+    int      titleHook    = 1;          // TitleHook: hook the title's pad-apply method (fallback route)
+    int      logEffects   = 0;          // LogEffects: log the raw effect objects (calibration; works with Triggers=0)
+    int      layout       = 0;          // Layout: bytes (0) | floats (1), see DualSenseCore.h
+    int      chainJaxe    = 0;          // ChainJaxeHook: accept a slot already redirected by JAXE_DS_TRIGGERS=1
+    int      useRvaHints  = 1;          // UseRvaHints: fall back to ApplyRva / SlotRva for this exe build
+    int      scanTimeout  = 600;        // ScanTimeoutSec: give up looking for the title image after this
+    int      sigOffset    = 0;          // ApplySignatureOffset: function start = match + this
+    uint64_t applyRva     = 0xC16250;   // ApplyRva (hint, GTA6 Xbox 1.0.2.1)
+    uint64_t slotRva      = 0x65F1CF0;  // SlotRva (hint)
+    uint64_t imageSize    = 0xB06C200;  // ImageSize: SizeOfImage of the title (0 = any >= 64 MiB)
+    char     sig[512]     = "";         // ApplySignature: byte pattern, "48 8B ?? ..." (empty = hints only)
+    bool Wanted() const { return triggers || lightbar || logEffects; }
+};
+static GameHookConfig g_gh;
+static std::atomic<bool> g_ghLoaded{ false };    // g_gh is final (hooks may be called before)
+static std::atomic<int>  g_exclusiveOutput{ 0 }; // [General] ExclusiveOutput
+
+static uint64_t ReadIniU64(const wchar_t* section, const wchar_t* key, uint64_t def) {
+    if (!g_iniFound) return def;
+    wchar_t buf[64] = L"";
+    GetPrivateProfileStringW(section, key, L"", buf, 64, g_iniPath);
+    if (!buf[0]) return def;
+    wchar_t* end = nullptr;
+    unsigned long long v = wcstoull(buf, &end, 0); // decimal or 0x hex
+    if (end == buf) { LogMsg("Config: [%ls] %ls='%ls' is not a number; using default", section, key, buf); return def; }
+    return uint64_t(v);
+}
+
+static void LoadGameHookConfig() {
+    GameHookConfig d;
+    const wchar_t* S = L"GameHook";
+    g_gh.triggers    = ReadIniInt(S, L"Triggers",       d.triggers,    0, 1);
+    g_gh.lightbar    = ReadIniInt(S, L"Lightbar",       d.lightbar,    0, 1);
+    g_gh.playerLeds  = ReadIniInt(S, L"PlayerLeds",     d.playerLeds,  0, 31);
+    g_gh.sdl         = ReadIniInt(S, L"Sdl",            d.sdl,         0, 1);
+    g_gh.titleHook   = ReadIniInt(S, L"TitleHook",      d.titleHook,   0, 1);
+    g_gh.logEffects  = ReadIniInt(S, L"LogEffects",     d.logEffects,  0, 1);
+    g_gh.chainJaxe   = ReadIniInt(S, L"ChainJaxeHook",  d.chainJaxe,   0, 1);
+    g_gh.useRvaHints = ReadIniInt(S, L"UseRvaHints",    d.useRvaHints, 0, 1);
+    g_gh.scanTimeout = ReadIniInt(S, L"ScanTimeoutSec", d.scanTimeout, 10, 3600);
+    g_gh.sigOffset   = ReadIniInt(S, L"ApplySignatureOffset", d.sigOffset, -4096, 4096);
+    g_gh.applyRva    = ReadIniU64(S, L"ApplyRva",  d.applyRva);
+    g_gh.slotRva     = ReadIniU64(S, L"SlotRva",   d.slotRva);
+    g_gh.imageSize   = ReadIniU64(S, L"ImageSize", d.imageSize);
+    wchar_t buf[512] = L"";
+    if (g_iniFound) GetPrivateProfileStringW(S, L"ApplySignature", L"", buf, 512, g_iniPath);
+    for (int i = 0; i < 511; ++i) { g_gh.sig[i] = char(buf[i] < 128 ? buf[i] : '!'); if (!buf[i]) break; }
+    g_gh.sig[511] = 0;
+    wchar_t lay[16] = L"bytes";
+    if (g_iniFound) GetPrivateProfileStringW(S, L"Layout", L"bytes", lay, 16, g_iniPath);
+    if (_wcsicmp(lay, L"floats") == 0) g_gh.layout = GFX_LAYOUT_FLOATS;
+    else if (_wcsicmp(lay, L"bytes") != 0) LogMsg("Config: invalid [GameHook] Layout '%ls'; using bytes", lay);
+    g_exclusiveOutput = ReadIniInt(L"General", L"ExclusiveOutput", 0, 0, 1);
+    g_outOpt.game.playerLeds = BYTE(g_gh.playerLeds);
+    g_ghLoaded.store(true, std::memory_order_release);
+    LogMsg("Config: GameHook Triggers=%d Lightbar=%d PlayerLeds=0x%02X Sdl=%d TitleHook=%d LogEffects=%d Layout=%s "
+           "ChainJaxeHook=%d UseRvaHints=%d ApplyRva=0x%llX SlotRva=0x%llX ImageSize=0x%llX Signature=%s ExclusiveOutput=%d",
+           g_gh.triggers, g_gh.lightbar, g_gh.playerLeds, g_gh.sdl, g_gh.titleHook, g_gh.logEffects,
+           g_gh.layout == GFX_LAYOUT_FLOATS ? "floats" : "bytes", g_gh.chainJaxe, g_gh.useRvaHints,
+           (unsigned long long)g_gh.applyRva, (unsigned long long)g_gh.slotRva, (unsigned long long)g_gh.imageSize,
+           g_gh.sig[0] ? "set" : "none", g_exclusiveOutput.load());
 }
 
 static void LoadBridgeConfig() {
@@ -172,6 +243,7 @@ static void LoadBridgeConfig() {
            g_cfg.writeRetry, g_cfg.consoleReset, g_cfg.lightbarOff ? "off" : "legacy",
            g_cfg.stateLog, g_cfg.stateLogHz, g_cfg.stateLogMaxLines);
     g_outOpt.lightbarOff = g_cfg.lightbarOff != 0;
+    LoadGameHookConfig();
 }
 
 static void LoadConfig() {
@@ -243,7 +315,8 @@ static void SendDualSenseOutputLocked(BYTE leftMotor, BYTE rightMotor, bool rese
 
     BYTE report[DS_MAX_REPORT_LEN];
     DWORD reportLen = BuildLegacyReport(report, g_isBluetooth, leftMotor, rightMotor, resetAll,
-                                        g_isBluetooth ? NextBtSeqLocked() : 0, &g_outOpt);
+                                        g_isBluetooth ? NextBtSeqLocked() : 0,
+                                        allowReopen ? &g_outOpt : nullptr); // shutdown resets: plain reset, no game effects
     if (WriteReportLocked(report, reportLen, allowReopen)) NoteSentLocked(report);
 }
 
@@ -367,14 +440,99 @@ static PFN_XInputGetState     Orig_XInputGetState     = nullptr;
 static PFN_XInputSetState     Orig_XInputSetState     = nullptr;
 static PFN_GetProcAddress     Orig_GetProcAddress     = nullptr;
 
+// [General] ExclusiveOutput=1: SDL's own rumble packets are not sent (we report
+// success), so the bridge is the only writer of output reports. Off by default.
+static bool Exclusive() { return g_ghLoaded.load(std::memory_order_acquire) && g_exclusiveOutput.load(std::memory_order_relaxed) != 0; }
+
 static bool WINAPI Hook_SDL_RumbleGamepad(void* gamepad, uint16_t low_frequency_rumble, uint16_t high_frequency_rumble, uint32_t duration_ms) {
     QueueGameRumble16(low_frequency_rumble, high_frequency_rumble);
+    if (Exclusive()) return true;
     return Orig_SDL_RumbleGamepad ? Orig_SDL_RumbleGamepad(gamepad, low_frequency_rumble, high_frequency_rumble, duration_ms) : true;
 }
 
 static bool WINAPI Hook_SDL_RumbleJoystick(void* joystick, uint16_t low_frequency_rumble, uint16_t high_frequency_rumble, uint32_t duration_ms) {
     QueueGameRumble16(low_frequency_rumble, high_frequency_rumble);
+    if (Exclusive()) return true;
     return Orig_SDL_RumbleJoystick ? Orig_SDL_RumbleJoystick(joystick, low_frequency_rumble, high_frequency_rumble, duration_ms) : true;
+}
+
+// --- 4b. The game's effects: shared state + SDL effect/LED interception ---
+// Producers (SDL hooks, the title hook) fold effects into g_gameOv under
+// g_gameLock and bump g_gameSeq; the writer copies it into g_outOpt.game.
+static SRWLOCK               g_gameLock = SRWLOCK_INIT;
+static GameOverlay           g_gameOv;        // under g_gameLock
+static std::atomic<uint32_t> g_gameSeq{ 0 };
+static std::atomic<int>      g_sdlCalls[4]{};  // first-call log: effect, joystick effect, LED, joystick LED
+
+static void NoteSdlCall(int which, const char* name, int size) {
+    if (g_sdlCalls[which].fetch_add(1, std::memory_order_relaxed) == 0)
+        LogMsg("SDL: first %s call (size=%d)", name, size);
+}
+
+static bool SdlFxWanted() { return g_ghLoaded.load(std::memory_order_acquire) && g_gh.sdl && (g_gh.triggers || g_gh.lightbar); }
+
+using PFN_SDL_SendGamepadEffect  = bool(WINAPI*)(void* gamepad, const void* data, int size);
+using PFN_SDL_SendJoystickEffect = bool(WINAPI*)(void* joystick, const void* data, int size);
+using PFN_SDL_SetGamepadLED      = bool(WINAPI*)(void* gamepad, uint8_t red, uint8_t green, uint8_t blue);
+using PFN_SDL_SetJoystickLED     = bool(WINAPI*)(void* joystick, uint8_t red, uint8_t green, uint8_t blue);
+using PFN_SDL_GetGamepadType     = int(WINAPI*)(void* gamepad);
+static PFN_SDL_SendGamepadEffect  Orig_SDL_SendGamepadEffect  = nullptr;
+static PFN_SDL_SendJoystickEffect Orig_SDL_SendJoystickEffect = nullptr;
+static PFN_SDL_SetGamepadLED      Orig_SDL_SetGamepadLED      = nullptr;
+static PFN_SDL_SetJoystickLED     Orig_SDL_SetJoystickLED     = nullptr;
+static PFN_SDL_GetGamepadType     g_sdlGetGamepadType         = nullptr;
+constexpr int SDL_GAMEPAD_TYPE_PS5_VALUE = 6; // SDL3 SDL_GamepadType: UNKNOWN, STANDARD, XBOX360, XBOXONE, PS3, PS4, PS5
+
+static void FoldSdlEffect(const void* data, int size) {
+    if (!data || size != 47) return; // DS5EffectsState_t
+    AcquireSRWLockExclusive(&g_gameLock);
+    int got = ApplySdlPs5Effect(g_gameOv, static_cast<const BYTE*>(data), size_t(size), g_gh.triggers != 0, g_gh.lightbar != 0);
+    ReleaseSRWLockExclusive(&g_gameLock);
+    if (got) g_gameSeq.fetch_add(1, std::memory_order_release);
+}
+
+static void FoldSdlLed(uint8_t r, uint8_t g, uint8_t b) {
+    if (!g_gh.lightbar) return;
+    AcquireSRWLockExclusive(&g_gameLock);
+    g_gameOv.rgb[0] = r; g_gameOv.rgb[1] = g; g_gameOv.rgb[2] = b; g_gameOv.lightSet = true;
+    ReleaseSRWLockExclusive(&g_gameLock);
+    g_gameSeq.fetch_add(1, std::memory_order_release);
+}
+
+static bool WINAPI Hook_SDL_SendGamepadEffect(void* gamepad, const void* data, int size) {
+    NoteSdlCall(0, "SDL_SendGamepadEffect", size);
+    if (SdlFxWanted() && (!g_sdlGetGamepadType || g_sdlGetGamepadType(gamepad) == SDL_GAMEPAD_TYPE_PS5_VALUE)) {
+        FoldSdlEffect(data, size);
+        if (Exclusive()) return true;
+    }
+    return Orig_SDL_SendGamepadEffect ? Orig_SDL_SendGamepadEffect(gamepad, data, size) : false;
+}
+
+static bool WINAPI Hook_SDL_SendJoystickEffect(void* joystick, const void* data, int size) {
+    NoteSdlCall(1, "SDL_SendJoystickEffect", size);
+    if (SdlFxWanted()) {
+        FoldSdlEffect(data, size);
+        if (Exclusive()) return true;
+    }
+    return Orig_SDL_SendJoystickEffect ? Orig_SDL_SendJoystickEffect(joystick, data, size) : false;
+}
+
+static bool WINAPI Hook_SDL_SetGamepadLED(void* gamepad, uint8_t red, uint8_t green, uint8_t blue) {
+    NoteSdlCall(2, "SDL_SetGamepadLED", 3);
+    if (SdlFxWanted()) {
+        FoldSdlLed(red, green, blue);
+        if (Exclusive()) return true;
+    }
+    return Orig_SDL_SetGamepadLED ? Orig_SDL_SetGamepadLED(gamepad, red, green, blue) : false;
+}
+
+static bool WINAPI Hook_SDL_SetJoystickLED(void* joystick, uint8_t red, uint8_t green, uint8_t blue) {
+    NoteSdlCall(3, "SDL_SetJoystickLED", 3);
+    if (SdlFxWanted()) {
+        FoldSdlLed(red, green, blue);
+        if (Exclusive()) return true;
+    }
+    return Orig_SDL_SetJoystickLED ? Orig_SDL_SetJoystickLED(joystick, red, green, blue) : false;
 }
 
 static DWORD WINAPI Hook_XInputGetState(DWORD dwUserIndex, XINPUT_STATE* pState) {
@@ -415,6 +573,24 @@ static FARPROC WINAPI Hook_GetProcAddress(HMODULE hModule, LPCSTR lpProcName) {
         if (strcmp(lpProcName, "SDL_RumbleJoystick") == 0) {
             if (!Orig_SDL_RumbleJoystick) Orig_SDL_RumbleJoystick = FnCast<PFN_SDL_RumbleJoystick>(proc);
             return FnCast<FARPROC>(Hook_SDL_RumbleJoystick);
+        }
+        if (strcmp(lpProcName, "SDL_SendGamepadEffect") == 0) {
+            if (!Orig_SDL_SendGamepadEffect) Orig_SDL_SendGamepadEffect = FnCast<PFN_SDL_SendGamepadEffect>(proc);
+            if (!g_sdlGetGamepadType && Orig_GetProcAddress)
+                g_sdlGetGamepadType = FnCast<PFN_SDL_GetGamepadType>(Orig_GetProcAddress(hModule, "SDL_GetGamepadType"));
+            return FnCast<FARPROC>(Hook_SDL_SendGamepadEffect);
+        }
+        if (strcmp(lpProcName, "SDL_SendJoystickEffect") == 0) {
+            if (!Orig_SDL_SendJoystickEffect) Orig_SDL_SendJoystickEffect = FnCast<PFN_SDL_SendJoystickEffect>(proc);
+            return FnCast<FARPROC>(Hook_SDL_SendJoystickEffect);
+        }
+        if (strcmp(lpProcName, "SDL_SetGamepadLED") == 0) {
+            if (!Orig_SDL_SetGamepadLED) Orig_SDL_SetGamepadLED = FnCast<PFN_SDL_SetGamepadLED>(proc);
+            return FnCast<FARPROC>(Hook_SDL_SetGamepadLED);
+        }
+        if (strcmp(lpProcName, "SDL_SetJoystickLED") == 0) {
+            if (!Orig_SDL_SetJoystickLED) Orig_SDL_SetJoystickLED = FnCast<PFN_SDL_SetJoystickLED>(proc);
+            return FnCast<FARPROC>(Hook_SDL_SetJoystickLED);
         }
         if (strcmp(lpProcName, "XInputGetState") == 0) {
             if (!Orig_XInputGetState) Orig_XInputGetState = FnCast<PFN_XInputGetState>(proc);
@@ -469,6 +645,10 @@ static void PatchAllModules() {
             PatchIAT(me.hModule, "kernel32.dll",    "GetProcAddress",     (void*)Hook_GetProcAddress,     (void**)&Orig_GetProcAddress);
             PatchIAT(me.hModule, "SDL3.dll",        "SDL_RumbleGamepad",  (void*)Hook_SDL_RumbleGamepad,  (void**)&Orig_SDL_RumbleGamepad);
             PatchIAT(me.hModule, "SDL3.dll",        "SDL_RumbleJoystick", (void*)Hook_SDL_RumbleJoystick, (void**)&Orig_SDL_RumbleJoystick);
+            PatchIAT(me.hModule, "SDL3.dll",        "SDL_SendGamepadEffect",  (void*)Hook_SDL_SendGamepadEffect,  (void**)&Orig_SDL_SendGamepadEffect);
+            PatchIAT(me.hModule, "SDL3.dll",        "SDL_SendJoystickEffect", (void*)Hook_SDL_SendJoystickEffect, (void**)&Orig_SDL_SendJoystickEffect);
+            PatchIAT(me.hModule, "SDL3.dll",        "SDL_SetGamepadLED",      (void*)Hook_SDL_SetGamepadLED,      (void**)&Orig_SDL_SetGamepadLED);
+            PatchIAT(me.hModule, "SDL3.dll",        "SDL_SetJoystickLED",     (void*)Hook_SDL_SetJoystickLED,     (void**)&Orig_SDL_SetJoystickLED);
             PatchIAT(me.hModule, "xinput1_4.dll",   "XInputGetState",     (void*)Hook_XInputGetState,     (void**)&Orig_XInputGetState);
             PatchIAT(me.hModule, "xinput1_4.dll",   "XInputSetState",     (void*)Hook_XInputSetState,     (void**)&Orig_XInputSetState);
         } while (Module32NextW(snap, &me));
@@ -511,23 +691,354 @@ static void InstallConsoleResetHandler() {
     }
 }
 
+// --- 8. The title's pad-apply hook (fallback route for the game's effects) ---
+// jaxe (as of v2026.12.09.3) never calls SDL's effect or LED functions, so the
+// SDL interception above sees nothing there; with JAXE_DS_TRIGGERS=1 jaxe
+// itself reads the title's effects but only hands them to its own HID writer,
+// which runs only when SDL3.dll is missing. This hook reads the same effect
+// list in our process and feeds our writer.
+//
+// Everything runs on GameHookThread (never under the loader lock): find the
+// title image (a committed, non-module PE32+ mapping), locate the apply method
+// (byte signature, else the RVA hint for the known build), validate the vtable
+// slot, then swap that one pointer with an interlocked compare-exchange. That
+// slot is the only game memory the bridge ever writes; it is restored on
+// FreeLibrary.
+using PFN_TitleApply = uint8_t(*)(void* pad, const void* list);
+using PFN_TitleKind  = int(*)(const void* object);
+
+static std::atomic<PFN_TitleApply> g_origApply{ nullptr };
+static void* volatile*  g_applySlot = nullptr;
+static uintptr_t        g_imgBase = 0, g_imgEnd = 0;
+static PeView           g_pe;
+static std::atomic<bool> g_titleHooked{ false };
+static std::atomic<int>  g_fxLogLines{ 0 };
+constexpr int FX_LOG_CAP = 400;
+
+// Memory readability via VirtualQuery, with a one-region cache per capture.
+struct ReadableCache {
+    uintptr_t lo = 0, hi = 0;
+    bool Check(const void* p, size_t n) {
+        uintptr_t a = uintptr_t(p);
+        if (a < 0x10000 || a + n < a || (a & 7) != 0) return false;
+        if (a >= lo && a + n <= hi) return true;
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (!VirtualQuery(p, &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT) return false;
+        DWORD pr = mbi.Protect & 0xFF;
+        if ((mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) || pr == PAGE_EXECUTE) return false;
+        lo = uintptr_t(mbi.BaseAddress); hi = lo + mbi.RegionSize;
+        return a + n <= hi;
+    }
+};
+
+static bool InImageExec(uintptr_t p) { return p >= g_imgBase && p < g_imgEnd && g_pe.Exec(p - g_imgBase); }
+static bool InImageData(uintptr_t p, size_t n) { return p >= g_imgBase && p + n <= g_imgEnd && g_pe.Data(p - g_imgBase, n); }
+
+static void LogRawEffect(const GameEffect& e, int result) {
+    int n = g_fxLogLines.fetch_add(1, std::memory_order_relaxed);
+    if (n > FX_LOG_CAP) return;
+    if (n == FX_LOG_CAP) { LogMsg("GameHook: effect log cap reached (%d lines)", n); return; }
+    float f[3]; memcpy(f, e.v, sizeof(f));
+    LogMsg("fx kind=%d w8=%u v=%02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X f=%.3f,%.3f,%.3f -> %d",
+           e.kind, e.target, e.v[0], e.v[1], e.v[2], e.v[3], e.v[4], e.v[5], e.v[6], e.v[7],
+           e.v[8], e.v[9], e.v[10], e.v[11], e.v[12], e.v[13], e.v[14], e.v[15],
+           double(f[0]), double(f[1]), double(f[2]), result);
+}
+
+// Reads the effect list the title passed to apply. Every pointer is checked
+// before it is read; the kind getter must be code inside the title image.
+static void CaptureTitleEffects(const void* list) {
+    ReadableCache rc;
+    if (!list || !rc.Check(list, 16)) return;
+    const void* const* objs = nullptr; uint32_t count = 0;
+    memcpy(&objs, list, sizeof(objs));
+    memcpy(&count, static_cast<const BYTE*>(list) + 8, sizeof(count));
+    if (!objs || count == 0 || count > 64 || !rc.Check(objs, size_t(count) * sizeof(void*))) return;
+    bool changed = false;
+    static uint64_t s_lastSig[64]; static int s_lastSigN = 0; // de-dup for LogEffects (game thread only)
+    for (uint32_t i = 0; i < count; ++i) {
+        const BYTE* obj = static_cast<const BYTE*>(objs[i]);
+        if (!obj || !rc.Check(obj, 0x20)) continue;
+        uintptr_t vt = 0; memcpy(&vt, obj, sizeof(vt));
+        if (!InImageData(vt, 16)) continue;
+        uintptr_t getter = 0; memcpy(&getter, reinterpret_cast<const void*>(vt + 8), sizeof(getter));
+        if (!InImageExec(getter)) continue;
+        GameEffect e;
+        e.kind = reinterpret_cast<PFN_TitleKind>(getter)(obj);
+        memcpy(&e.target, obj + 8, 4);
+        memcpy(e.v, obj + 0x10, 16);
+        int r = GFX_IGNORED;
+        if (g_gh.triggers || g_gh.lightbar) {
+            AcquireSRWLockExclusive(&g_gameLock);
+            GameOverlay before = g_gameOv;
+            r = ApplyGameEffect(g_gameOv, e, g_gh.layout, g_gh.triggers != 0, g_gh.lightbar != 0);
+            if (memcmp(&before, &g_gameOv, sizeof(before)) != 0) changed = true;
+            ReleaseSRWLockExclusive(&g_gameLock);
+        }
+        if (g_gh.logEffects) {
+            uint64_t sig = uint64_t(uint32_t(e.kind)) * 0x9E3779B97F4A7C15ull ^ (uint64_t(e.target) << 40);
+            for (int k = 0; k < 16; ++k) sig = (sig ^ e.v[k]) * 0x100000001B3ull;
+            bool seen = false;
+            for (int k = 0; k < s_lastSigN; ++k) if (s_lastSig[k] == sig) { seen = true; break; }
+            if (!seen) {
+                s_lastSig[s_lastSigN < 64 ? s_lastSigN++ : int(sig % 64)] = sig;
+                LogRawEffect(e, r);
+            }
+        }
+    }
+    if (changed) g_gameSeq.fetch_add(1, std::memory_order_release);
+}
+
+static uint8_t TitleApplyHook(void* pad, const void* list) {
+    PFN_TitleApply orig = g_origApply.load(std::memory_order_acquire);
+    uint8_t result = orig ? orig(pad, list) : 0;
+    CaptureTitleEffects(list);
+    return result;
+}
+
+// Is `p` code in a module the loader knows (jaxe.exe, a DLL)? Fills its name.
+static bool InLoaderModule(uintptr_t p, wchar_t* name, DWORD cch) {
+    HMODULE m = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            reinterpret_cast<LPCWSTR>(p), &m) || !m) return false;
+    if (name && cch) { name[0] = 0; GetModuleFileNameW(m, name, cch); }
+    return true;
+}
+
+// Finds the title: a committed allocation that starts with an x64 PE whose
+// SizeOfImage matches (ImageSize, or >= 64 MiB when 0) and that is not a
+// loader module. Returns the number of candidates; the first goes to *base.
+static int FindTitleImage(uintptr_t* base, PeView* pe) {
+    int found = 0;
+    uintptr_t a = 0x10000;
+    MEMORY_BASIC_INFORMATION mbi{};
+    while (a < 0x7FFFFFFF0000ull && VirtualQuery(reinterpret_cast<void*>(a), &mbi, sizeof(mbi))) {
+        uintptr_t rb = uintptr_t(mbi.BaseAddress), next = rb + mbi.RegionSize;
+        if (next <= a) break;
+        if (mbi.State == MEM_COMMIT && mbi.BaseAddress == mbi.AllocationBase && mbi.RegionSize >= 0x1000 &&
+            !(mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) && (mbi.Protect & 0xFF) != PAGE_EXECUTE) {
+            const BYTE* h = reinterpret_cast<const BYTE*>(rb);
+            PeView v;
+            if (h[0] == 'M' && h[1] == 'Z' && ParsePe64(h, 0x1000, &v) &&
+                (g_gh.imageSize ? v.sizeOfImage == g_gh.imageSize : v.sizeOfImage >= 0x4000000u) &&
+                !InLoaderModule(rb, nullptr, 0)) {
+                if (found == 0) { *base = rb; *pe = v; }
+                ++found;
+            }
+        }
+        a = next;
+    }
+    return found;
+}
+
+// Searches the readable parts of the image's executable sections.
+static int ScanExecForSignature(uintptr_t base, const PeView& pe, const int16_t* pat, int patLen, uintptr_t* hit) {
+    int total = 0;
+    for (int s = 0; s < pe.nsec; ++s) {
+        if (!(pe.sec[s].ch & 0x20000000u)) continue;
+        uintptr_t p = base + pe.sec[s].va, end = p + pe.sec[s].vsize;
+        while (p < end) {
+            MEMORY_BASIC_INFORMATION mbi{};
+            if (!VirtualQuery(reinterpret_cast<void*>(p), &mbi, sizeof(mbi))) break;
+            uintptr_t re = uintptr_t(mbi.BaseAddress) + mbi.RegionSize; if (re > end) re = end;
+            bool readable = mbi.State == MEM_COMMIT && !(mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) && (mbi.Protect & 0xFF) != PAGE_EXECUTE;
+            if (readable && re > p) {
+                size_t offs[2];
+                int n = FindPattern(reinterpret_cast<const BYTE*>(p), size_t(re - p), pat, patLen, offs, 2);
+                if (n > 0 && total == 0) *hit = p + offs[0];
+                total += n;
+            }
+            p = re;
+        }
+    }
+    return total;
+}
+
+// Finds the vtable slot that holds `fn` in the non-executable sections.
+static int ScanDataForPointer(uintptr_t base, const PeView& pe, uintptr_t fn, uintptr_t* slot) {
+    int total = 0;
+    for (int s = 0; s < pe.nsec; ++s) {
+        if (pe.sec[s].ch & 0x20000000u) continue;
+        uintptr_t p = base + pe.sec[s].va, end = p + (pe.sec[s].vsize & ~uintptr_t(7));
+        while (p < end) {
+            MEMORY_BASIC_INFORMATION mbi{};
+            if (!VirtualQuery(reinterpret_cast<void*>(p), &mbi, sizeof(mbi))) break;
+            uintptr_t re = uintptr_t(mbi.BaseAddress) + mbi.RegionSize; if (re > end) re = end;
+            bool readable = mbi.State == MEM_COMMIT && !(mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) && (mbi.Protect & 0xFF) != PAGE_EXECUTE;
+            if (readable)
+                for (uintptr_t q = (p + 7) & ~uintptr_t(7); q + 8 <= re; q += 8)
+                    if (*reinterpret_cast<const uintptr_t*>(q) == fn) { if (total == 0) *slot = q; ++total; }
+            p = re > p ? re : p + 0x1000;
+        }
+    }
+    return total;
+}
+
+static bool InstallTitleHook() {
+    uintptr_t base = 0; PeView pe;
+    int images = FindTitleImage(&base, &pe);
+    if (images == 0) return false; // not mapped yet; the caller retries
+    if (images > 1) { LogMsg("GameHook: %d title-image candidates; set [GameHook] ImageSize to pick one", images); return false; }
+    g_imgBase = base; g_imgEnd = base + pe.sizeOfImage; g_pe = pe;
+    LogMsg("GameHook: title image at 0x%llX size 0x%X, %d sections", (unsigned long long)base, pe.sizeOfImage, pe.nsec);
+
+    uintptr_t fn = 0;
+    if (g_gh.sig[0]) {
+        static int16_t pat[256];
+        int patLen = ParsePattern(g_gh.sig, pat, 256);
+        if (patLen < 8) { LogMsg("GameHook: ApplySignature unusable (%d bytes; need >= 8)", patLen); return true; }
+        uintptr_t hit = 0;
+        int n = ScanExecForSignature(base, pe, pat, patLen, &hit);
+        if (n != 1) { LogMsg("GameHook: ApplySignature matched %d times (need exactly 1); not hooking", n); return true; }
+        fn = hit + intptr_t(g_gh.sigOffset);
+        LogMsg("GameHook: signature hit at RVA 0x%llX (apply RVA 0x%llX)", (unsigned long long)(hit - base), (unsigned long long)(fn - base));
+    } else if (g_gh.useRvaHints) {
+        fn = base + uintptr_t(g_gh.applyRva);
+        LogMsg("GameHook: no signature; using the ApplyRva hint 0x%llX", (unsigned long long)g_gh.applyRva);
+    } else {
+        LogMsg("GameHook: no ApplySignature and UseRvaHints=0; not hooking");
+        return true;
+    }
+    if (!InImageExec(fn)) { LogMsg("GameHook: apply 0x%llX is not code in the image; not hooking", (unsigned long long)fn); return true; }
+
+    uintptr_t slot = 0;
+    if (g_gh.useRvaHints && g_gh.slotRva) {
+        slot = base + uintptr_t(g_gh.slotRva);
+    } else {
+        int n = ScanDataForPointer(base, pe, fn, &slot);
+        if (n != 1) { LogMsg("GameHook: %d data slots hold the apply pointer (need exactly 1); not hooking", n); return true; }
+    }
+    ReadableCache rc;
+    if (!InImageData(slot, 8) || !rc.Check(reinterpret_cast<void*>(slot), 8)) {
+        LogMsg("GameHook: slot RVA 0x%llX is not readable data in the image; not hooking", (unsigned long long)(slot - base));
+        return true;
+    }
+    uintptr_t cur = *reinterpret_cast<const volatile uintptr_t*>(slot);
+    if (cur != fn) {
+        wchar_t mod[MAX_PATH] = L"";
+        bool jaxeOwned = InLoaderModule(cur, mod, MAX_PATH);
+        if (!(jaxeOwned && g_gh.chainJaxe)) {
+            LogMsg("GameHook: slot holds 0x%llX, not the apply method 0x%llX%s%ls; not hooking%s",
+                   (unsigned long long)cur, (unsigned long long)fn, jaxeOwned ? " (code in " : "", jaxeOwned ? mod : L"",
+                   jaxeOwned ? "). JAXE_DS_TRIGGERS=1 swaps this slot itself: unset it, or set [GameHook] ChainJaxeHook=1" : "");
+            return true;
+        }
+        LogMsg("GameHook: slot already redirected into %ls; chaining (ChainJaxeHook=1)", mod);
+    }
+    DWORD oldProt = 0;
+    if (!VirtualProtect(reinterpret_cast<void*>(slot), 8, PAGE_READWRITE, &oldProt)) {
+        LogMsg("GameHook: VirtualProtect failed (err=%lu); not hooking", GetLastError());
+        return true;
+    }
+    g_origApply.store(reinterpret_cast<PFN_TitleApply>(cur), std::memory_order_release);
+    void* prev = InterlockedCompareExchangePointer(reinterpret_cast<void* volatile*>(slot),
+                                                   reinterpret_cast<void*>(&TitleApplyHook), reinterpret_cast<void*>(cur));
+    DWORD tmp = 0;
+    VirtualProtect(reinterpret_cast<void*>(slot), 8, oldProt, &tmp);
+    if (prev != reinterpret_cast<void*>(cur)) {
+        LogMsg("GameHook: slot changed while hooking; not hooking");
+        return true;
+    }
+    g_applySlot = reinterpret_cast<void* volatile*>(slot);
+    g_titleHooked.store(true, std::memory_order_release);
+    LogMsg("GameHook: title pad-apply hooked (slot RVA 0x%llX, original 0x%llX)", (unsigned long long)(slot - base), (unsigned long long)cur);
+    return true;
+}
+
+// FreeLibrary only (not process exit): put the original pointer back.
+static void RemoveTitleHook() {
+    if (!g_titleHooked.load(std::memory_order_acquire) || !g_applySlot) return;
+    DWORD oldProt = 0;
+    if (!VirtualProtect((void*)g_applySlot, 8, PAGE_READWRITE, &oldProt)) return;
+    InterlockedCompareExchangePointer(g_applySlot, reinterpret_cast<void*>(g_origApply.load()), reinterpret_cast<void*>(&TitleApplyHook));
+    DWORD tmp = 0;
+    VirtualProtect((void*)g_applySlot, 8, oldProt, &tmp);
+    g_titleHooked.store(false);
+}
+
+static void LogCoexistence() {
+    char trig[16] = "", light[32] = "", ds[16] = "";
+    GetEnvironmentVariableA("JAXE_DS_TRIGGERS", trig, sizeof(trig));
+    GetEnvironmentVariableA("JAXE_DS_LIGHTBAR", light, sizeof(light));
+    GetEnvironmentVariableA("JAXE_DUALSENSE", ds, sizeof(ds));
+    bool sdl = GetModuleHandleW(L"SDL3.dll") != nullptr;
+    LogMsg("Coexistence: SDL3.dll loaded=%d JAXE_DS_TRIGGERS='%s' JAXE_DS_LIGHTBAR='%s' JAXE_DUALSENSE='%s' ExclusiveOutput=%d",
+           sdl ? 1 : 0, trig, light, ds, g_exclusiveOutput.load());
+    if (!sdl && strcmp(ds, "0") != 0)
+        LogMsg("Coexistence: no SDL3.dll, so jaxe reads the DualSense itself and writes its own output reports "
+               "(rumble, and triggers/lightbar with JAXE_DS_TRIGGERS/JAXE_DS_LIGHTBAR) on every change; "
+               "they will alternate with ours, and our rumble hooks see no rumble. Put SDL3.dll back in jaxe's bin folder.");
+    if (trig[0] == '1' && !g_gh.chainJaxe && g_gh.titleHook && g_gh.Wanted())
+        LogMsg("Coexistence: JAXE_DS_TRIGGERS=1 redirects the same slot; our title hook will refuse it (unset it or ChainJaxeHook=1)");
+}
+
+static DWORD WINAPI GameHookThread(LPVOID) {
+    uint64_t start = NowMs();
+    bool coexLogged = false, done = !(g_gh.titleHook && g_gh.Wanted()), lostLogged = false;
+    while (g_running.load()) {
+        uint64_t now = NowMs();
+        if (!coexLogged && now - start >= 15000) { LogCoexistence(); coexLogged = true; }
+        if (!done) {
+            if (InstallTitleHook()) done = true;
+            else if (now - start >= uint64_t(g_gh.scanTimeout) * 1000) {
+                LogMsg("GameHook: no title image found in %d s; title effects off (rumble-derived output continues)", g_gh.scanTimeout);
+                done = true;
+            }
+        }
+        if (g_titleHooked.load() && !lostLogged && g_applySlot && *g_applySlot != reinterpret_cast<void*>(&TitleApplyHook)) {
+            LogMsg("GameHook: the slot no longer points at our hook (someone else changed it); title effects stop");
+            lostLogged = true;
+        }
+        if (done && coexLogged && (!g_titleHooked.load() || lostLogged)) break;
+        Sleep(done ? 2000 : 500);
+    }
+    return 0;
+}
+
+// Writer thread only: copies the game's effects into g_outOpt when they
+// changed. Returns true when the next report differs because of it.
+static uint32_t g_gameSeqApplied = 0;
+static bool SyncGameOverlay() {
+    if (!(g_gh.triggers || g_gh.lightbar)) return false;
+    uint32_t seq = g_gameSeq.load(std::memory_order_acquire);
+    if (seq == g_gameSeqApplied) return false;
+    g_gameSeqApplied = seq;
+    AcquireSRWLockShared(&g_gameLock);
+    GameOverlay ov = g_gameOv;
+    ReleaseSRWLockShared(&g_gameLock);
+    ov.active = true;
+    ov.playerLeds = BYTE(g_gh.playerLeds);
+    AcquireSRWLockExclusive(&g_ioLock); // the reader's open-time reset also builds with g_outOpt
+    g_outOpt.game = ov;
+    ReleaseSRWLockExclusive(&g_ioLock);
+    return true;
+}
+
 // Dedicated output/rumble writer thread so game/input threads never block on HID writes or file I/O
 static DWORD WINAPI RumbleWriterThread(LPVOID) {
     LoadConfig();
     if (g_cfg.consoleReset) InstallConsoleResetHandler();
+    if (HANDLE t = CreateThread(nullptr, 0, GameHookThread, nullptr, 0, nullptr)) CloseHandle(t);
     uint32_t lastPacked = 0xFFFFFFFFu;
     uint32_t lastOpen = g_openCount.load(std::memory_order_relaxed);
     BYTE lastL = 0, lastR = 0;
+    bool gameDue = false;
+    uint64_t lastGameSend = 0;
     while (g_running.load()) {
         bool pending = g_hasPendingRumble.exchange(false, std::memory_order_acq_rel);
-        if (g_cfg.stateLog) MaybeLogState(NowMs(), "legacy");
-        // After a reopen (WriteRetry), resend the last rumble once: the open only sent a reset.
-        bool reopened = g_cfg.writeRetry && lastPacked != 0xFFFFFFFFu &&
+        uint64_t now = NowMs();
+        if (g_cfg.stateLog) MaybeLogState(now, "legacy");
+        // The game's effects changed: resend the current rumble with them, at most every 8 ms.
+        if (SyncGameOverlay()) gameDue = true;
+        bool gameSend = gameDue && now - lastGameSend >= 8;
+        // After a reopen (WriteRetry), resend the last state once: the open only sent a reset.
+        bool reopened = g_cfg.writeRetry && (lastPacked != 0xFFFFFFFFu || g_outOpt.game.active) &&
                         g_openCount.load(std::memory_order_relaxed) != lastOpen;
-        if (!pending && !reopened) {
+        if (!pending && !reopened && !gameSend) {
             Sleep(2);
             continue;
         }
+        if (gameSend || pending) { gameDue = false; lastGameSend = now; }
         lastOpen = g_openCount.load(std::memory_order_relaxed);
         if (!pending) {
             AcquireSRWLockExclusive(&g_ioLock);
@@ -622,7 +1133,7 @@ static void ResetTriggersOnDetach() {
     ReleaseSRWLockExclusive(&g_ioLock);
 }
 
-BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID) {
+BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID lpReserved) {
     if (reason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(hModule);
         g_hModule = hModule;
@@ -633,6 +1144,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID) {
         CreateThread(nullptr, 0, RumbleWriterThread, nullptr, 0, nullptr);
     } else if (reason == DLL_PROCESS_DETACH) {
         g_running.store(false);
+        if (!lpReserved) RemoveTitleHook(); // FreeLibrary: the game must not call into unloaded code
         ResetTriggersOnDetach();
     }
     return TRUE;
