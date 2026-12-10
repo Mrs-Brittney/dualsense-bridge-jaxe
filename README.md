@@ -42,10 +42,12 @@ Put `DualSenseBridge.ini` next to `DualSenseBridge.asi` (the path comes from the
 |---|---|---|
 | `[General] WriteRetry` | `1` | A failed HID write closes the handle (cancelling the reader's blocking read), waits 1 s, reopens and resends the current state. `0` = old behaviour (failures ignored until the reader notices). Never changes report bytes. |
 | `[General] ConsoleReset` | `1` | `SetConsoleCtrlHandler`: closing the jaxe console (or Ctrl+C/Ctrl+Break, logoff, shutdown) resets triggers and rumble. Returns FALSE so jaxe's own handling still runs. Never changes report bytes. |
+| `[Lightbar] Mode` | `legacy` | `off` keeps the lightbar dark (RGB 0,0,0; player LED unchanged). Changes only the three RGB bytes. |
+| `[Debug] StateLog` | `0` | `1` writes a throttled one-line state dump (`state t=... L= R= L2= R2= rt= lt= rgb= ok= fail=`, taken from the last report actually written) `StateLogHz` (1-10, default 4) times per second, capped at `StateLogMaxLines` (default 20000) per session. |
 
 ## Logs
 
-`DualSenseBridge.log` is written to the launch working directory. On each jaxe launch the previous log is moved to `DualSenseBridge.log.old`; a second process loading the `.asi` during the same launch (e.g. launcher + game) keeps appending instead of rotating. Heavy-rumble/event lines are capped at 200 per session. On `DLL_PROCESS_DETACH` the bridge sends the trigger/rumble reset directly (try-lock, no waits under the loader lock).
+`DualSenseBridge.log` is written to the launch working directory. On each jaxe launch the previous log is moved to `DualSenseBridge.log.old`; a second process loading the `.asi` during the same launch (e.g. launcher + game) keeps appending instead of rotating. Heavy-rumble/event lines are capped at 200 per session; `[Debug] StateLog` lines have their own cap (`StateLogMaxLines`). On `DLL_PROCESS_DETACH` the bridge sends the trigger/rumble reset directly (try-lock, no waits under the loader lock).
 
 ## Bluetooth
 

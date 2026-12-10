@@ -70,7 +70,23 @@ static void SealOutputReport(BYTE* report, bool bluetooth) {
 
 // Legacy report: the original bridge's mapping (USB bytes unchanged).
 // `report` must hold DS_MAX_REPORT_LEN bytes; returns the length to write.
-static uint32_t BuildLegacyReport(BYTE* report, bool bluetooth, BYTE leftMotor, BYTE rightMotor, bool resetAll, BYTE btSeq = 0) {
+// --- Output options (ini) applied on top of a built report ---
+// All defaults leave the report exactly as built.
+struct OutputOptions {
+    bool lightbarOff = false; // [Lightbar] Mode=off: RGB 0,0,0 instead of the rumble colour
+};
+
+// `c` is the common block (report + offset); `lightReset` is the builder's
+// "everything off" case, which already clears the LED bytes.
+static void ApplyOutputOptions(BYTE* c, bool lightReset, const OutputOptions* opt) {
+    if (!opt) return;
+    if (opt->lightbarOff && !lightReset) {
+        c[44] = 0; c[45] = 0; c[46] = 0; // lightbar red/green/blue
+    }
+}
+
+static uint32_t BuildLegacyReport(BYTE* report, bool bluetooth, BYTE leftMotor, BYTE rightMotor, bool resetAll, BYTE btSeq = 0,
+                                  const OutputOptions* opt = nullptr) {
     uint32_t reportLen = 0;
     int offset = FrameOutputReport(report, bluetooth, btSeq, &reportLen);
 
@@ -122,6 +138,17 @@ static uint32_t BuildLegacyReport(BYTE* report, bool bluetooth, BYTE leftMotor, 
         report[offset + 46] = b;
     }
 
+    ApplyOutputOptions(report + offset, resetAll, opt);
     SealOutputReport(report, bluetooth);
     return reportLen;
 }
+
+// --- Throttle for the [Debug] state log: at most `hz` lines per second ---
+struct RateGate {
+    uint64_t next = 0;
+    bool Allow(uint64_t nowMs, int hz) {
+        if (hz <= 0 || nowMs < next) return false;
+        next = nowMs + uint64_t(1000 / hz);
+        return true;
+    }
+};

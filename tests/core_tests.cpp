@@ -98,9 +98,44 @@ static void TestBluetoothFraming() {
 }
 
 
+// 3) Output options: defaults change nothing; Lightbar=off only clears RGB.
+static void TestOutputOptions() {
+    OutputOptions def, off; off.lightbarOff = true;
+    int defBad = 0, offBad = 0;
+    for (int bt = 0; bt < 2; ++bt)
+        for (int l = 0; l < 256; ++l)
+            for (int r = 0; r < 256; ++r) {
+                bool reset = (l == 0 && r == 0);
+                BYTE a[DS_MAX_REPORT_LEN], b[DS_MAX_REPORT_LEN], c[DS_MAX_REPORT_LEN];
+                uint32_t na = BuildLegacyReport(a, bt, BYTE(l), BYTE(r), reset, 3);
+                uint32_t nb = BuildLegacyReport(b, bt, BYTE(l), BYTE(r), reset, 3, &def);
+                BuildLegacyReport(c, bt, BYTE(l), BYTE(r), reset, 3, &off);
+                if (na != nb || memcmp(a, b, na) != 0) ++defBad;
+                int o = bt ? 3 : 1;
+                for (uint32_t k = 0; k < na; ++k) {
+                    bool rgb = (int(k) >= o + 44 && int(k) <= o + 46);
+                    bool crc = bt && k >= 74;
+                    if (rgb && c[k] != 0) { ++offBad; break; }
+                    if (!rgb && !crc && c[k] != a[k]) { ++offBad; break; }
+                }
+            }
+    CHECK(defBad == 0, "default OutputOptions changed %d reports", defBad);
+    CHECK(offBad == 0, "Lightbar=off touched more than RGB in %d reports", offBad);
+    printf("output options: default == plain build, Lightbar=off clears only RGB (bad %d/%d)\n", defBad, offBad);
+}
+
+static void TestRateGate() {
+    RateGate g; int n = 0;
+    for (uint64_t t = 1000; t < 11000; t += 2) if (g.Allow(t, 4)) ++n;
+    CHECK(n == 40, "4 Hz over 10 s gave %d lines", n);
+    RateGate z; CHECK(!z.Allow(5000, 0), "0 Hz never logs");
+}
+
 int main() {
     TestLegacyUsbIdentical();
     TestBluetoothFraming();
+    TestOutputOptions();
+    TestRateGate();
     if (g_fails) { printf("FAILED: %d checks, %d failed\n", g_checks, g_fails); return 1; }
     printf("ALL PASS: %d checks, 0 failed\n", g_checks);
     return 0;

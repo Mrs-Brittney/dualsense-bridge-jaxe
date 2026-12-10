@@ -143,8 +143,13 @@ static bool ResolveIniPath() {
 struct BridgeConfig {
     int writeRetry       = 1;     // [General] WriteRetry: close + reopen after 1 s when a HID write fails
     int consoleReset     = 1;     // [General] ConsoleReset: reset triggers when the console window closes
+    int lightbarOff      = 0;     // [Lightbar] Mode=off
+    int stateLog         = 0;     // [Debug] StateLog: periodic one-line state dump
+    int stateLogHz       = 4;     // [Debug] StateLogHz (1-10)
+    int stateLogMaxLines = 20000; // [Debug] StateLogMaxLines per session
 };
-static BridgeConfig g_cfg;
+static BridgeConfig  g_cfg;
+static OutputOptions g_outOpt; // built from g_cfg in LoadConfig; read by the writer thread only
 
 static int ReadIniInt(const wchar_t* section, const wchar_t* key, int def, int lo, int hi) {
     if (!g_iniFound) return def;
@@ -156,7 +161,17 @@ static void LoadBridgeConfig() {
     BridgeConfig d;
     g_cfg.writeRetry       = ReadIniInt(L"General", L"WriteRetry",       d.writeRetry,       0, 1);
     g_cfg.consoleReset     = ReadIniInt(L"General", L"ConsoleReset",     d.consoleReset,     0, 1);
-    LogMsg("Config: WriteRetry=%d ConsoleReset=%d", g_cfg.writeRetry, g_cfg.consoleReset);
+    wchar_t mode[16] = L"legacy";
+    if (g_iniFound) GetPrivateProfileStringW(L"Lightbar", L"Mode", L"legacy", mode, 16, g_iniPath);
+    if (_wcsicmp(mode, L"off") == 0) g_cfg.lightbarOff = 1;
+    else if (_wcsicmp(mode, L"legacy") != 0) LogMsg("Config: invalid [Lightbar] Mode '%ls'; using legacy", mode);
+    g_cfg.stateLog         = ReadIniInt(L"Debug",   L"StateLog",         d.stateLog,         0, 1);
+    g_cfg.stateLogHz       = ReadIniInt(L"Debug",   L"StateLogHz",       d.stateLogHz,       1, 10);
+    g_cfg.stateLogMaxLines = ReadIniInt(L"Debug",   L"StateLogMaxLines", d.stateLogMaxLines, 0, 1000000);
+    LogMsg("Config: WriteRetry=%d ConsoleReset=%d Lightbar=%s StateLog=%d (%d Hz, max %d lines)",
+           g_cfg.writeRetry, g_cfg.consoleReset, g_cfg.lightbarOff ? "off" : "legacy",
+           g_cfg.stateLog, g_cfg.stateLogHz, g_cfg.stateLogMaxLines);
+    g_outOpt.lightbarOff = g_cfg.lightbarOff != 0;
 }
 
 static void LoadConfig() {
@@ -193,14 +208,43 @@ static bool WriteReportLocked(const BYTE* report, DWORD len, bool allowReopen = 
     return false;
 }
 
+// --- 0c. [Debug] StateLog: throttled one-line state dump ---
+static RateGate         g_stateGate;
+static std::atomic<int> g_stateLines{ 0 };
+static BYTE             g_sentBlock[47] = {}; // common block of the last report written (diagnostics only)
+
+// Caller holds g_ioLock (it reads g_sentBlock).
+static void NoteSentLocked(const BYTE* report) {
+    memcpy(g_sentBlock, report + (g_isBluetooth ? 3 : 1), sizeof(g_sentBlock));
+}
+
+static void MaybeLogState(uint64_t now, const char* profile) {
+    if (!g_cfg.stateLog || !g_stateGate.Allow(now, g_cfg.stateLogHz)) return;
+    int n = g_stateLines.fetch_add(1, std::memory_order_relaxed);
+    if (n > g_cfg.stateLogMaxLines) return;
+    if (n == g_cfg.stateLogMaxLines) { LogMsg("State log cap reached (%d lines)", n); return; }
+    BYTE c[47];
+    AcquireSRWLockShared(&g_ioLock);
+    memcpy(c, g_sentBlock, sizeof(c));
+    bool open = g_hDevice != INVALID_HANDLE_VALUE, bt = g_isBluetooth;
+    ReleaseSRWLockShared(&g_ioLock);
+    AcquireSRWLockShared(&g_stateLock);
+    BYTE l2 = g_dsState.Gamepad.bLeftTrigger, r2 = g_dsState.Gamepad.bRightTrigger;
+    ReleaseSRWLockShared(&g_stateLock);
+    LogMsg("state t=%llu prof=%s open=%d bt=%d L=%u R=%u L2=%u R2=%u rt=%02X:%02X,%02X,%02X lt=%02X:%02X,%02X,%02X rgb=%u,%u,%u ok=%u fail=%u",
+           (unsigned long long)now, profile, open ? 1 : 0, bt ? 1 : 0, c[3], c[2], l2, r2,
+           c[10], c[11], c[12], c[13], c[21], c[22], c[23], c[24], c[44], c[45], c[46],
+           g_writesOk.load(std::memory_order_relaxed), g_writeFails.load(std::memory_order_relaxed));
+}
+
 // --- 1. Send Real Rumble & Event-Driven Trigger Effects (Worker Thread Only) ---
 static void SendDualSenseOutputLocked(BYTE leftMotor, BYTE rightMotor, bool resetAll = false, bool allowReopen = true) {
     if (g_hDevice == INVALID_HANDLE_VALUE) return;
 
     BYTE report[DS_MAX_REPORT_LEN];
     DWORD reportLen = BuildLegacyReport(report, g_isBluetooth, leftMotor, rightMotor, resetAll,
-                                        g_isBluetooth ? NextBtSeqLocked() : 0);
-    WriteReportLocked(report, reportLen, allowReopen);
+                                        g_isBluetooth ? NextBtSeqLocked() : 0, &g_outOpt);
+    if (WriteReportLocked(report, reportLen, allowReopen)) NoteSentLocked(report);
 }
 
 // Fast, non-blocking hook entry: stores latest rumble values only
@@ -476,6 +520,7 @@ static DWORD WINAPI RumbleWriterThread(LPVOID) {
     BYTE lastL = 0, lastR = 0;
     while (g_running.load()) {
         bool pending = g_hasPendingRumble.exchange(false, std::memory_order_acq_rel);
+        if (g_cfg.stateLog) MaybeLogState(NowMs(), "legacy");
         // After a reopen (WriteRetry), resend the last rumble once: the open only sent a reset.
         bool reopened = g_cfg.writeRetry && lastPacked != 0xFFFFFFFFu &&
                         g_openCount.load(std::memory_order_relaxed) != lastOpen;
