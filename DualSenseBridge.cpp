@@ -24,6 +24,7 @@ constexpr USHORT DS_PID_EDGE     = 0x0DF2;
 
 static HANDLE g_hDevice     = INVALID_HANDLE_VALUE;
 static bool   g_isBluetooth = false;
+static USHORT g_outReportLen = 48;
 static BYTE   g_btSeq       = 0;     // Bluetooth output sequence (0-15), under g_ioLock
 static SRWLOCK g_ioLock     = SRWLOCK_INIT;
 static SRWLOCK g_stateLock  = SRWLOCK_INIT;
@@ -373,7 +374,8 @@ static void SendDualSenseOutputLocked(BYTE leftMotor, BYTE rightMotor, bool rese
     DWORD reportLen = BuildLegacyReport(report, g_isBluetooth, leftMotor, rightMotor, resetAll,
                                         g_isBluetooth ? NextBtSeqLocked() : 0,
                                         allowReopen ? &g_outOpt : nullptr); // shutdown resets: plain reset, no game effects
-    if (WriteReportLocked(report, reportLen, allowReopen)) NoteSentLocked(report);
+    DWORD writeLen = (g_isBluetooth && g_outReportLen > reportLen) ? g_outReportLen : reportLen;
+    if (WriteReportLocked(report, writeLen, allowReopen)) NoteSentLocked(report);
 }
 
 // Fast, non-blocking hook entry: stores latest rumble values only
@@ -424,6 +426,7 @@ static bool OpenDualSenseLocked() {
                     if (caps.InputReportByteLength == 64 || caps.InputReportByteLength == 78) {
                         g_hDevice = h;
                         g_isBluetooth = (caps.InputReportByteLength == 78);
+                        g_outReportLen = caps.OutputReportByteLength;
                         g_btSeq = 0;
                         g_openCount.fetch_add(1, std::memory_order_relaxed);
                         LogMsg("Opened DualSense PID=0x%04X InputLen=%u BT=%d",
@@ -1919,7 +1922,8 @@ static bool SendTunedOutputLocked(const TunedOut& o) {
 
     BYTE report[DS_MAX_REPORT_LEN];
     DWORD reportLen = BuildTunedReport(report, g_isBluetooth, o, g_isBluetooth ? NextBtSeqLocked() : 0, &g_outOpt);
-    if (!WriteReportLocked(report, reportLen)) return false;
+    DWORD writeLen = (g_isBluetooth && g_outReportLen > reportLen) ? g_outReportLen : reportLen;
+    if (!WriteReportLocked(report, writeLen)) return false;
     NoteSentLocked(report);
     return true;
 }

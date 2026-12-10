@@ -23,7 +23,7 @@ typedef unsigned char BYTE; // same type as <windows.h>'s BYTE
 //   [74..77] = CRC-32 (little endian) over 0xA2 followed by bytes 0..73.
 // Linux increments the sequence on every report (wrapping at 16); SDL sends 0.
 // We follow Linux.
-constexpr uint32_t DS_MAX_REPORT_LEN = 78; // Bluetooth 0x31 report; USB 0x02 is 48
+constexpr uint32_t DS_MAX_REPORT_LEN = 547; // Windows Bluetooth HID output report is 547 bytes; USB 0x02 is 48
 constexpr uint32_t DS_USB_REPORT_LEN = 48;
 constexpr uint32_t DS_BT_REPORT_LEN  = 78;
 constexpr BYTE     DS_USB_OUTPUT_ID  = 0x02;
