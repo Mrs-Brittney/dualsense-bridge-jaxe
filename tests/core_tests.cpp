@@ -111,6 +111,23 @@ static void TestBluetoothFraming() {
         }
     CHECK(bad == 0, "BT framing over all L/R: %d bad", bad);
     printf("bluetooth framing: exact-byte vectors + 65536 L/R structural checks, %d bad\n", bad);
+    // Write length: BT pads with zeros to the device's output length (clamped to
+    // the buffer, never below the report); USB writes the 48 bytes as built.
+    BYTE p[DS_MAX_REPORT_LEN], ref78[DS_BT_REPORT_LEN];
+    BuildLegacyReport(p, true, 200, 230, false, 5); memcpy(ref78, p, sizeof(ref78));
+    bool tailZero = true;
+    for (uint32_t k = DS_BT_REPORT_LEN; k < DS_MAX_REPORT_LEN; ++k) tailZero = tailZero && p[k] == 0;
+    CHECK(tailZero, "BT report buffer is zero past byte 77");
+    memset(p + DS_BT_REPORT_LEN, 0xEE, DS_MAX_REPORT_LEN - DS_BT_REPORT_LEN);
+    CHECK(PadOutputReport(p, true, 78, 547) == 547 && memcmp(p, ref78, 78) == 0, "BT write length 547, report bytes kept");
+    tailZero = true;
+    for (uint32_t k = DS_BT_REPORT_LEN; k < DS_MAX_REPORT_LEN; ++k) tailZero = tailZero && p[k] == 0;
+    CHECK(tailZero, "BT padding is zeros");
+    CHECK(PadOutputReport(p, true, 78, 4096) == DS_MAX_REPORT_LEN, "BT write length clamped to the buffer");
+    CHECK(PadOutputReport(p, true, 78, 78) == 78 && PadOutputReport(p, true, 78, 0) == 78, "BT write length never below the report");
+    BYTE uu[DS_MAX_REPORT_LEN]; BuildLegacyReport(uu, false, 200, 230, false);
+    std::vector<BYTE> before = Bytes(uu, DS_MAX_REPORT_LEN);
+    CHECK(PadOutputReport(uu, false, 48, 547) == 48 && Bytes(uu, DS_MAX_REPORT_LEN) == before, "USB write length 48, buffer untouched");
 }
 
 

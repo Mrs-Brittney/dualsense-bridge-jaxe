@@ -23,7 +23,10 @@ typedef unsigned char BYTE; // same type as <windows.h>'s BYTE
 //   [74..77] = CRC-32 (little endian) over 0xA2 followed by bytes 0..73.
 // Linux increments the sequence on every report (wrapping at 16); SDL sends 0.
 // We follow Linux.
-constexpr uint32_t DS_MAX_REPORT_LEN = 78; // Bluetooth 0x31 report; USB 0x02 is 48
+// DS_MAX_REPORT_LEN is the size of the output buffer, not of a report: the
+// largest output length Windows exposes (Bluetooth caps.OutputReportByteLength
+// is 547). The reports themselves are DS_USB_REPORT_LEN / DS_BT_REPORT_LEN.
+constexpr uint32_t DS_MAX_REPORT_LEN = 547;
 constexpr uint32_t DS_USB_REPORT_LEN = 48;
 constexpr uint32_t DS_BT_REPORT_LEN  = 78;
 constexpr BYTE     DS_USB_OUTPUT_ID  = 0x02;
@@ -72,6 +75,20 @@ static void SealOutputReport(BYTE* report, bool bluetooth) {
     if (!bluetooth) return;
     uint32_t crc = ComputeBtCrc32(report, DS_BT_CRC_OFFSET);
     memcpy(&report[DS_BT_CRC_OFFSET], &crc, sizeof(crc));
+}
+
+// Length to hand to WriteFile. USB: the report as built (48), unchanged.
+// Bluetooth: Windows expects the device's full output report length
+// (caps.OutputReportByteLength, 547), so the 78-byte report is zero-padded
+// after the CRC up to min(deviceOutLen, DS_MAX_REPORT_LEN), never below
+// reportLen. `report` must hold DS_MAX_REPORT_LEN bytes.
+static_assert(DS_MAX_REPORT_LEN >= DS_BT_REPORT_LEN, "buffer holds the BT report");
+static uint32_t PadOutputReport(BYTE* report, bool bluetooth, uint32_t reportLen, uint32_t deviceOutLen) {
+    if (!bluetooth) return reportLen;
+    uint32_t writeLen = deviceOutLen < DS_MAX_REPORT_LEN ? deviceOutLen : DS_MAX_REPORT_LEN;
+    if (writeLen < reportLen) writeLen = reportLen;
+    memset(report + reportLen, 0, writeLen - reportLen); // FrameOutputReport zeroed it already; keep it so
+    return writeLen;
 }
 
 // --- Output options (ini) applied on top of a built report ---
