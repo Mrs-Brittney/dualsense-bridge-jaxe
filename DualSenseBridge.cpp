@@ -55,6 +55,16 @@ static uint64_t NowMs() {
     return uint64_t(c.QuadPart / freq.QuadPart) * 1000ull + uint64_t(c.QuadPart % freq.QuadPart) * 1000ull / uint64_t(freq.QuadPart);
 }
 
+#ifndef DSB_BUILD
+#define DSB_BUILD "dev" // the build passes -DDSB_BUILD=\"<git short sha>\"
+#endif
+
+// [Debug] Verbose: detailed one-off lines (candidate modules, hook details,
+// coexistence report, SDL first calls, heavy-rumble events, haptics format).
+// Off by default; warnings and errors are always logged.
+static std::atomic<int> g_verbose{ 0 };
+static bool Verbose() { return g_verbose.load(std::memory_order_relaxed) != 0; }
+
 static void LogMsg(const char* fmt, ...) {
     FILE* f = nullptr;
     if (fopen_s(&f, "DualSenseBridge.log", "a") == 0 && f) {
@@ -156,6 +166,7 @@ struct BridgeConfig {
     int stateLog         = 0;     // [Debug] StateLog: periodic one-line state dump
     int stateLogHz       = 4;     // [Debug] StateLogHz (1-10)
     int stateLogMaxLines = 20000; // [Debug] StateLogMaxLines per session
+    int verbose          = 0;     // [Debug] Verbose: detailed one-off log lines
 };
 static BridgeConfig  g_cfg;
 static OutputOptions g_outOpt; // built from g_cfg in LoadConfig; written by the writer thread under g_ioLock
@@ -166,10 +177,11 @@ static int ReadIniInt(const wchar_t* section, const wchar_t* key, int def, int l
     return v < lo ? lo : (v > hi ? hi : v);
 }
 
-// [GameHook]: the game's own trigger effects and lightbar. Everything off by default.
+// [GameHook]: the game's own trigger effects and lightbar. On by default (Triggers=1,
+// Lightbar=1, confirmed on hardware with GTA6 1.0.2.1); LogEffects stays off.
 struct GameHookConfig {
-    int      triggers     = 0;          // Triggers: game trigger effects replace the rumble-derived ones
-    int      lightbar     = 0;          // Lightbar: game lightbar colour (+ PlayerLeds) replaces ours
+    int      triggers     = 1;          // Triggers: game trigger effects replace the rumble-derived ones
+    int      lightbar     = 1;          // Lightbar: game lightbar colour (+ PlayerLeds) replaces ours
     int      playerLeds   = 0x04;       // PlayerLeds: player-LED byte sent with the game's colour (0-31)
     int      sdl          = 1;          // Sdl: read SDL_SendGamepadEffect / SDL_SetGamepadLED calls
     int      titleHook    = 1;          // TitleHook: hook the title's pad-apply method (fallback route)
@@ -186,7 +198,7 @@ struct GameHookConfig {
     uint64_t slotRva      = 0x65F1CF0;  // SlotRva (hint)
     uint64_t imageSize    = 0;          // ImageSize: 0 = no check; page-aligned = exact SizeOfImage; else upper bound
     int      preferNameSec = 20;        // PreferNameSec: only the named module counts for this long, then fallbacks
-    int      listModules  = 0;          // ListModules: log every loaded module (default 1 with TitleHook / LogEffects)
+    int      listModules  = 0;          // ListModules: log every loaded module (default 0)
     wchar_t  fallbackExclude[512] = L"libxess*,amd_fidelityfx*,nvngx*,sl.*,dstorage*,d3d12*"; // FallbackExclude: file-name globs
     wchar_t  module[256]  = L"jaxe-image-*.dll;game_scarlett_master.exe"; // Module: ';' list of file names / globs (case-insensitive)
     wchar_t  buildHash[80] = L"b99f876b74d4a77f"; // BuildHash: prefix of the exe blake3; a module name containing it wins
@@ -231,7 +243,7 @@ static void LoadGameHookConfig() {
     if (g_iniFound) GetPrivateProfileStringW(S, L"BuildHash", d.buildHash, g_gh.buildHash, 80, g_iniPath);
     if (g_iniFound) GetPrivateProfileStringW(S, L"FallbackExclude", d.fallbackExclude, g_gh.fallbackExclude, 512, g_iniPath);
     g_gh.preferNameSec = ReadIniInt(S, L"PreferNameSec", d.preferNameSec, 0, 600);
-    g_gh.listModules   = ReadIniInt(S, L"ListModules", (g_gh.titleHook || g_gh.logEffects) ? 1 : 0, 0, 1);
+    g_gh.listModules   = ReadIniInt(S, L"ListModules", d.listModules, 0, 1);
     wchar_t buf[512] = L"";
     if (g_iniFound) GetPrivateProfileStringW(S, L"ApplySignature", L"", buf, 512, g_iniPath);
     for (int i = 0; i < 511; ++i) { g_gh.sig[i] = char(buf[i] < 128 ? buf[i] : '!'); if (!buf[i]) break; }
@@ -245,7 +257,12 @@ static void LoadGameHookConfig() {
     g_outOpt.game.playerLeds = BYTE(g_gh.playerLeds);
     g_logEffectsNow.store(g_gh.logEffects, std::memory_order_relaxed);
     g_ghLoaded.store(true, std::memory_order_release);
-    LogMsg("Config: GameHook Triggers=%d Lightbar=%d PlayerLeds=0x%02X Sdl=%d TitleHook=%d LogEffects=%d EffectLogMax=%d DiagLogMax=%d DiagPerKeyMax=%d Layout=%s "
+    if (!Verbose())
+        LogMsg("Config: GameHook Triggers=%d Lightbar=%d PlayerLeds=0x%02X TitleHook=%d Sdl=%d Layout=%s LogEffects=%d ListModules=%d ExclusiveOutput=%d",
+               g_gh.triggers, g_gh.lightbar, g_gh.playerLeds, g_gh.titleHook, g_gh.sdl,
+               g_gh.layout == GFX_LAYOUT_AUTO ? "auto" : (g_gh.layout == GFX_LAYOUT_FLOATS ? "floats" : "bytes"),
+               g_gh.logEffects, g_gh.listModules, g_exclusiveOutput.load());
+    else LogMsg("Config: GameHook Triggers=%d Lightbar=%d PlayerLeds=0x%02X Sdl=%d TitleHook=%d LogEffects=%d EffectLogMax=%d DiagLogMax=%d DiagPerKeyMax=%d Layout=%s "
            "ChainJaxeHook=%d UseRvaHints=%d ApplyRva=0x%llX SlotRva=0x%llX Module=%ls BuildHash=%ls ImageSize=0x%llX PreferNameSec=%d ListModules=%d FallbackExclude=%ls Signature=%s ExclusiveOutput=%d",
            g_gh.triggers, g_gh.lightbar, g_gh.playerLeds, g_gh.sdl, g_gh.titleHook, g_gh.logEffects, g_gh.effectLogMax,
            g_gh.diagLogMax, g_gh.diagPerKeyMax, g_gh.layout == GFX_LAYOUT_AUTO ? "auto" : (g_gh.layout == GFX_LAYOUT_FLOATS ? "floats" : "bytes"), g_gh.chainJaxe, g_gh.useRvaHints,
@@ -268,9 +285,11 @@ static void LoadBridgeConfig() {
     g_cfg.stateLog         = ReadIniInt(L"Debug",   L"StateLog",         d.stateLog,         0, 1);
     g_cfg.stateLogHz       = ReadIniInt(L"Debug",   L"StateLogHz",       d.stateLogHz,       1, 10);
     g_cfg.stateLogMaxLines = ReadIniInt(L"Debug",   L"StateLogMaxLines", d.stateLogMaxLines, 0, 1000000);
-    LogMsg("Config: WriteRetry=%d ConsoleReset=%d Lightbar=%s StateLog=%d (%d Hz, max %d lines)",
+    g_cfg.verbose          = ReadIniInt(L"Debug",   L"Verbose",          d.verbose,          0, 1);
+    g_verbose.store(g_cfg.verbose, std::memory_order_relaxed);
+    LogMsg("Config: WriteRetry=%d ConsoleReset=%d Lightbar=%s StateLog=%d (%d Hz, max %d lines) Verbose=%d",
            g_cfg.writeRetry, g_cfg.consoleReset, g_cfg.lightbarOff ? "off" : "legacy",
-           g_cfg.stateLog, g_cfg.stateLogHz, g_cfg.stateLogMaxLines);
+           g_cfg.stateLog, g_cfg.stateLogHz, g_cfg.stateLogMaxLines, g_cfg.verbose);
     g_outOpt.lightbarOff = g_cfg.lightbarOff != 0;
     LoadGameHookConfig();
 }
@@ -522,7 +541,7 @@ static std::atomic<uint32_t> g_gameSeq{ 0 };
 static std::atomic<int>      g_sdlCalls[4]{};  // first-call log: effect, joystick effect, LED, joystick LED
 
 static void NoteSdlCall(int which, const char* name, int size) {
-    if (g_sdlCalls[which].fetch_add(1, std::memory_order_relaxed) == 0)
+    if (g_sdlCalls[which].fetch_add(1, std::memory_order_relaxed) == 0 && Verbose())
         LogMsg("SDL: first %s call (size=%d)", name, size);
 }
 
@@ -1293,13 +1312,13 @@ static int FindTitleImage(uintptr_t* base, PeView* pe, wchar_t* path = nullptr, 
                 const ModuleEntry& me = g_mods.e[i];
                 if (TitleNameMatches(me, r)) {
                     int why = NamedReject(me, r);
-                    if (why != REJ_NONE && FirstTime(uintptr_t(me.base) ^ 0x11))
+                    if (why != REJ_NONE && Verbose() && FirstTime(uintptr_t(me.base) ^ 0x11))
                         LogMsg("GameHook: skipping %ls at 0x%llX SizeOfImage 0x%llX as a named title (Module/BuildHash match): %s", g_mods.name[i],
                                (unsigned long long)me.base, (unsigned long long)me.size, TitleRejectText(why));
                     continue;
                 }
                 int why = FallbackReject(me, full);
-                if (why != REJ_NONE && why != REJ_TOO_SMALL && why != REJ_NOT_X64 && FirstTime(uintptr_t(me.base)))
+                if (why != REJ_NONE && why != REJ_TOO_SMALL && why != REJ_NOT_X64 && Verbose() && FirstTime(uintptr_t(me.base)))
                     LogMsg("GameHook: skipping %ls at 0x%llX SizeOfImage 0x%llX as a fallback title: %s", g_mods.name[i],
                            (unsigned long long)me.base, (unsigned long long)me.size, TitleRejectText(why));
             }
@@ -1420,7 +1439,7 @@ static int InstallTitleHook(bool allowFallback, uint64_t slotElapsedMs) {
         }
         fn = base + uintptr_t(g_gh.applyRva);
         static uintptr_t hintLogged = 0;
-        if (hintLogged != base) { hintLogged = base; LogMsg("GameHook: no signature; using the ApplyRva hint 0x%llX", (unsigned long long)g_gh.applyRva); }
+        if (hintLogged != base && Verbose()) { hintLogged = base; LogMsg("GameHook: no signature; using the ApplyRva hint 0x%llX", (unsigned long long)g_gh.applyRva); }
     } else {
         LogMsg("GameHook: no ApplySignature and UseRvaHints=0; not hooking");
         return HOOK_DONE;
@@ -1514,7 +1533,7 @@ static void LogCoexistence() {
     GetEnvironmentVariableA("JAXE_DS_LIGHTBAR", light, sizeof(light));
     GetEnvironmentVariableA("JAXE_DUALSENSE", ds, sizeof(ds));
     bool sdl = GetModuleHandleW(L"SDL3.dll") != nullptr;
-    LogMsg("Coexistence: SDL3.dll loaded=%d JAXE_DS_TRIGGERS='%s' JAXE_DS_LIGHTBAR='%s' JAXE_DUALSENSE='%s' ExclusiveOutput=%d",
+    if (Verbose()) LogMsg("Coexistence: SDL3.dll loaded=%d JAXE_DS_TRIGGERS='%s' JAXE_DS_LIGHTBAR='%s' JAXE_DUALSENSE='%s' ExclusiveOutput=%d",
            sdl ? 1 : 0, trig, light, ds, g_exclusiveOutput.load());
     if (!sdl && strcmp(ds, "0") != 0)
         LogMsg("Coexistence: no SDL3.dll, so jaxe reads the DualSense itself and writes its own output reports "
@@ -1562,7 +1581,7 @@ static DWORD WINAPI GameHookThread(LPVOID) {
     return 0;
 }
 
-// --- 9. [Haptics] audio haptics prototype (off by default) ---
+// --- 9. [Haptics] audio haptics (Mode=synthetic by default) ---
 // USB only. Finds the DualSense render endpoint (friendly name match, or an
 // exact EndpointId), opens it with WASAPI and streams actuator audio on
 // channels 3-4. While the stream runs, our output reports clear the rumble-
@@ -1581,7 +1600,7 @@ static DWORD WINAPI GameHookThread(LPVOID) {
 #endif
 
 struct HapticsConfig {
-    int      mode       = 0;      // Mode: off (0) | synthetic (1) | game (2)
+    int      mode       = 1;      // Mode: off (0) | synthetic (1, default) | game (2)
     wchar_t  endpoint[128]   = L"Wireless Controller"; // Endpoint: friendly-name substring
     wchar_t  endpointId[512] = L"";                    // EndpointId: exact id (wins over Endpoint)
     int      exclusive  = 0;      // Exclusive: WASAPI exclusive mode (4 ch, 48 kHz, 16-bit)
@@ -1590,6 +1609,7 @@ struct HapticsConfig {
     int      latencyMs  = 20;     // LatencyMs: target buffer (10-100)
     uint64_t mixerRva   = 0x4E59960; // MixerRva: hint for Mode=game (logged only)
     char     mixerSig[512] = "";  // MixerSignature: byte pattern for Mode=game (logged only)
+    int      listEndpoints = 0;   // ListEndpoints: log every render endpoint once (default 0)
 };
 static HapticsConfig     g_hc;
 static SpscRing<16384>   g_hapticsRing; // stereo-interleaved actuator samples from a game source (none yet)
@@ -1597,8 +1617,8 @@ static SpscRing<16384>   g_hapticsRing; // stereo-interleaved actuator samples f
 static void LoadHapticsConfig() {
     HapticsConfig d;
     const wchar_t* S = L"Haptics";
-    wchar_t mode[16] = L"off";
-    if (g_iniFound) GetPrivateProfileStringW(S, L"Mode", L"off", mode, 16, g_iniPath);
+    wchar_t mode[16] = L"synthetic";
+    if (g_iniFound) GetPrivateProfileStringW(S, L"Mode", L"synthetic", mode, 16, g_iniPath);
     if (_wcsicmp(mode, L"synthetic") == 0) g_hc.mode = 1;
     else if (_wcsicmp(mode, L"game") == 0) g_hc.mode = 2;
     else { g_hc.mode = 0; if (_wcsicmp(mode, L"off") != 0) LogMsg("Config: invalid [Haptics] Mode '%ls'; using off", mode); }
@@ -1614,10 +1634,12 @@ static void LoadHapticsConfig() {
     g_hc.cutoffHz  = ReadIniInt(S, L"CutoffHz",  d.cutoffHz,  100, 4000);
     g_hc.latencyMs = ReadIniInt(S, L"LatencyMs", d.latencyMs, 10, 100);
     g_hc.mixerRva  = ReadIniU64(S, L"MixerRva",  d.mixerRva);
+    g_hc.listEndpoints = ReadIniInt(S, L"ListEndpoints", d.listEndpoints, 0, 1);
     if (g_hc.mode)
-        LogMsg("Config: [Haptics] Mode=%s Endpoint='%ls'%s Exclusive=%d Gain=%d%% CutoffHz=%d LatencyMs=%d",
+        LogMsg("Config: [Haptics] Mode=%s Endpoint='%ls'%s Exclusive=%d Gain=%d%% CutoffHz=%d LatencyMs=%d ListEndpoints=%d",
                g_hc.mode == 1 ? "synthetic" : "game", g_hc.endpoint, g_hc.endpointId[0] ? " (EndpointId set)" : "",
-               g_hc.exclusive, g_hc.gainPct, g_hc.cutoffHz, g_hc.latencyMs);
+               g_hc.exclusive, g_hc.gainPct, g_hc.cutoffHz, g_hc.latencyMs, g_hc.listEndpoints);
+    else LogMsg("Config: [Haptics] Mode=off");
 }
 
 // Public, documented COM identifiers (mmdeviceapi.h / audioclient.h /
@@ -1632,8 +1654,9 @@ static const PROPERTYKEY kPkeyFriendlyName = { { 0xA45C254E, 0xDF1C, 0x4EFD, { 0
 
 template <class T> static void SafeRelease(T*& p) { if (p) { p->Release(); p = nullptr; } }
 
-// Lists the active render endpoints (once) and returns the one to use.
-static IMMDevice* FindHapticsEndpoint(IMMDeviceEnumerator* en, bool logAll) {
+// Returns the render endpoint to use (its friendly name in `picked`); lists
+// every active one when `logAll` ([Haptics] ListEndpoints=1, once per run).
+static IMMDevice* FindHapticsEndpoint(IMMDeviceEnumerator* en, bool logAll, wchar_t* picked, size_t pickedCap) {
     IMMDeviceCollection* col = nullptr;
     if (FAILED(en->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, &col))) return nullptr;
     UINT count = 0; col->GetCount(&count);
@@ -1652,12 +1675,16 @@ static IMMDevice* FindHapticsEndpoint(IMMDeviceEnumerator* en, bool logAll) {
         }
         bool match = g_hc.endpointId[0] ? (id && wcscmp(id, g_hc.endpointId) == 0) : NameContainsNoCase(name, g_hc.endpoint);
         if (logAll) LogMsg("Haptics: render endpoint '%ls' id=%ls%s", name, id ? id : L"?", match ? "  <- match" : "");
-        if (match && ++matches == 1) { pick = dev; dev = nullptr; }
+        if (match && ++matches == 1) { pick = dev; dev = nullptr; wcsncpy_s(picked, pickedCap, name, _TRUNCATE); }
         if (id) CoTaskMemFree(id);
         SafeRelease(dev);
     }
     col->Release();
-    if (matches > 1 && logAll) LogMsg("Haptics: %d endpoints match; using the first (set [Haptics] EndpointId to choose)", matches);
+    static bool multiLogged = false;
+    if (matches > 1 && !multiLogged) {
+        multiLogged = true;
+        LogMsg("Haptics: %d endpoints match; using the first (set [Haptics] EndpointId to choose)", matches);
+    }
     return pick;
 }
 
@@ -1695,10 +1722,10 @@ static void LocateHapticsMixer() {
 static DWORD WINAPI HapticsThread(LPVOID) {
     LoadHapticsConfig();
     if (!g_hc.mode) return 0;
-    if (!g_exclusiveOutput.load())
+    if (!g_exclusiveOutput.load() && Verbose())
         LogMsg("Haptics: while the stream runs SDL's rumble packets are held back (they set 'disable audio haptics'), as with ExclusiveOutput=1");
     HRESULT hrCo = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    bool listed = false, btLogged = false, mixerLogged = false;
+    bool listed = false, btLogged = false, mixerLogged = false, missLogged = false;
     uint64_t start = NowMs();
     static float lr[2 * 9600], frame[8 * 9600];
     while (g_running.load()) {
@@ -1711,7 +1738,8 @@ static DWORD WINAPI HapticsThread(LPVOID) {
         WAVEFORMATEX* mix = nullptr; WAVEFORMATEXTENSIBLE ex{};
         const WAVEFORMATEX* fmt = nullptr; bool isFloat = false; UINT32 bufFrames = 0; int chans = 0; double fs = 48000;
         bool ok = SUCCEEDED(CoCreateInstance(kClsidMMDeviceEnumerator, nullptr, CLSCTX_ALL, kIidMMDeviceEnumerator, reinterpret_cast<void**>(&en)));
-        if (ok) { dev = FindHapticsEndpoint(en, !listed); listed = true; ok = dev != nullptr; }
+        wchar_t picked[256] = L"";
+        if (ok) { dev = FindHapticsEndpoint(en, g_hc.listEndpoints && !listed, picked, 256); listed = true; ok = dev != nullptr; }
         if (ok) ok = SUCCEEDED(dev->Activate(kIidAudioClient, CLSCTX_ALL, nullptr, reinterpret_cast<void**>(&ac)));
         REFERENCE_TIME dur = REFERENCE_TIME(g_hc.latencyMs) * 10000;
         if (ok && g_hc.exclusive) {
@@ -1737,7 +1765,7 @@ static DWORD WINAPI HapticsThread(LPVOID) {
             isFloat = (fmt->wFormatTag == WAVE_FORMAT_IEEE_FLOAT || (sub && IsEqualGUID(*sub, kSubtypeFloat))) && fmt->wBitsPerSample == 32;
             bool isPcm16 = (fmt->wFormatTag == WAVE_FORMAT_PCM || (sub && IsEqualGUID(*sub, kSubtypePcm))) && fmt->wBitsPerSample == 16;
             chans = fmt->nChannels; fs = double(fmt->nSamplesPerSec);
-            LogMsg("Haptics: format %d ch, %lu Hz, %d-bit %s, %s mode", chans, (unsigned long)fmt->nSamplesPerSec, fmt->wBitsPerSample,
+            if (Verbose()) LogMsg("Haptics: format %d ch, %lu Hz, %d-bit %s, %s mode", chans, (unsigned long)fmt->nSamplesPerSec, fmt->wBitsPerSample,
                    isFloat ? "float" : (isPcm16 ? "PCM" : "other"), fmt == mix ? "shared" : "exclusive");
             if (chans != 4 || !(isFloat || isPcm16) || fs < 8000 || fs > 192000) {
                 LogMsg("Haptics: need a 4-channel float32 or 16-bit endpoint; not streaming");
@@ -1747,9 +1775,12 @@ static DWORD WINAPI HapticsThread(LPVOID) {
         if (ok) ok = SUCCEEDED(ac->GetBufferSize(&bufFrames)) && SUCCEEDED(ac->GetService(kIidAudioRenderClient, reinterpret_cast<void**>(&rc)));
         if (ok) ok = SUCCEEDED(ac->Start());
         if (ok) {
-            LogMsg("Haptics: streaming (buffer %u frames); rumble-emulation bits off while running", bufFrames);
+            LogMsg("Haptics: streaming to '%ls' (%d ch, %lu Hz, %d-bit %s, %s, buffer %u frames); rumble-emulation bits off while running",
+                   picked, chans, (unsigned long)fmt->nSamplesPerSec, fmt->wBitsPerSample, isFloat ? "float" : "PCM",
+                   fmt == mix ? "shared" : "exclusive", bufFrames);
             g_sdlZeroSent.store(false);
             g_hapticsRunning.store(true);
+            missLogged = false; // a later failure (e.g. after an unplug) is logged once again
             HapticSynth syn; HapticEventDetector det; LowPass4 lpL, lpR;
             lpL.Set(fs, g_hc.cutoffHz); lpR.Set(fs, g_hc.cutoffHz);
             double gain = g_hc.gainPct / 100.0;
@@ -1787,9 +1818,9 @@ static DWORD WINAPI HapticsThread(LPVOID) {
         }
         SafeRelease(rc); SafeRelease(ac); SafeRelease(dev); SafeRelease(en);
         if (mix) CoTaskMemFree(mix);
-        if (!ok) {
-            static int fails = 0;
-            if (++fails <= 3 || (fails % 60) == 0) LogMsg("Haptics: no usable DualSense endpoint (attempt %d); retrying every 5 s", fails);
+        if (!ok && !missLogged) {
+            LogMsg("Haptics: no usable DualSense endpoint ('%ls'); rumble path continues, retrying quietly every 5 s", g_hc.endpointId[0] ? g_hc.endpointId : g_hc.endpoint);
+            missLogged = true;
         }
         btLogged = false;
         for (int i = 0; i < 50 && g_running.load(); ++i) Sleep(100);
@@ -1914,7 +1945,7 @@ static void TunedWriterLoop() {
 
         if (updated && (lMot >= 150 || rMot >= 150)) {
             int n = g_eventLogCount.fetch_add(1) + 1;
-            if ((n % 10) == 1 && LogEventAllowed()) {
+            if ((n % 10) == 1 && Verbose() && LogEventAllowed()) {
                 LogMsg("SDL_RumbleGamepad heavy #%d: L=%u R=%u", n, lMot, rMot);
             }
         }
@@ -1992,7 +2023,7 @@ static DWORD WINAPI RumbleWriterThread(LPVOID) {
 
         if (lMot >= 150 || rMot >= 150) {
             int n = g_eventLogCount.fetch_add(1) + 1;
-            if ((n % 10) == 1 && LogEventAllowed()) {
+            if ((n % 10) == 1 && Verbose() && LogEventAllowed()) {
                 LogMsg("SDL_RumbleGamepad heavy #%d: L=%u R=%u", n, lMot, rMot);
             }
         }
@@ -2070,7 +2101,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID lpReserved) {
         g_hModule = hModule;
         g_attachMs = NowMs();
         RotateLogOnLaunch();
-        LogMsg("DualSenseBridge loaded");
+        LogMsg("DualSenseBridge loaded (build %s)", DSB_BUILD);
         PatchAllModules();
         g_hReaderThread = CreateThread(nullptr, 0, HidPollThread, nullptr, 0, nullptr);
         CreateThread(nullptr, 0, RumbleWriterThread, nullptr, 0, nullptr);
