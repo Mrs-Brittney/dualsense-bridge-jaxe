@@ -172,7 +172,8 @@ struct GameHookConfig {
     int      sdl          = 1;          // Sdl: read SDL_SendGamepadEffect / SDL_SetGamepadLED calls
     int      titleHook    = 1;          // TitleHook: hook the title's pad-apply method (fallback route)
     int      logEffects   = 0;          // LogEffects: log the raw effect objects (calibration; works with Triggers=0)
-    int      layout       = 0;          // Layout: bytes (0) | floats (1), see DualSenseCore.h
+    int      layout       = GFX_LAYOUT_FLOATS; // Layout: floats (1, default; jaxe reads the objects this way) | bytes (0)
+    int      effectLogMax = 2000;       // EffectLogMax: log lines the effect/diagnostic log may write per session
     int      chainJaxe    = 0;          // ChainJaxeHook: accept a slot already redirected by JAXE_DS_TRIGGERS=1
     int      useRvaHints  = 1;          // UseRvaHints: fall back to ApplyRva / SlotRva for this exe build
     int      scanTimeout  = 120;        // ScanTimeoutSec: give up looking for the title module after this
@@ -211,7 +212,8 @@ static void LoadGameHookConfig() {
     g_gh.playerLeds  = ReadIniInt(S, L"PlayerLeds",     d.playerLeds,  0, 31);
     g_gh.sdl         = ReadIniInt(S, L"Sdl",            d.sdl,         0, 1);
     g_gh.titleHook   = ReadIniInt(S, L"TitleHook",      d.titleHook,   0, 1);
-    g_gh.logEffects  = ReadIniInt(S, L"LogEffects",     d.logEffects,  0, 1);
+    g_gh.logEffects  = ReadIniInt(S, L"LogEffects",     d.logEffects,  0, 2);
+    g_gh.effectLogMax = ReadIniInt(S, L"EffectLogMax",  d.effectLogMax, 10, 100000);
     g_gh.chainJaxe   = ReadIniInt(S, L"ChainJaxeHook",  d.chainJaxe,   0, 1);
     g_gh.useRvaHints = ReadIniInt(S, L"UseRvaHints",    d.useRvaHints, 0, 1);
     g_gh.scanTimeout = ReadIniInt(S, L"ScanTimeoutSec", d.scanTimeout, 10, 3600);
@@ -228,16 +230,16 @@ static void LoadGameHookConfig() {
     if (g_iniFound) GetPrivateProfileStringW(S, L"ApplySignature", L"", buf, 512, g_iniPath);
     for (int i = 0; i < 511; ++i) { g_gh.sig[i] = char(buf[i] < 128 ? buf[i] : '!'); if (!buf[i]) break; }
     g_gh.sig[511] = 0;
-    wchar_t lay[16] = L"bytes";
-    if (g_iniFound) GetPrivateProfileStringW(S, L"Layout", L"bytes", lay, 16, g_iniPath);
-    if (_wcsicmp(lay, L"floats") == 0) g_gh.layout = GFX_LAYOUT_FLOATS;
-    else if (_wcsicmp(lay, L"bytes") != 0) LogMsg("Config: invalid [GameHook] Layout '%ls'; using bytes", lay);
+    wchar_t lay[16] = L"floats";
+    if (g_iniFound) GetPrivateProfileStringW(S, L"Layout", L"floats", lay, 16, g_iniPath);
+    if (_wcsicmp(lay, L"bytes") == 0) g_gh.layout = GFX_LAYOUT_BYTES;
+    else if (_wcsicmp(lay, L"floats") != 0) LogMsg("Config: invalid [GameHook] Layout '%ls'; using floats", lay);
     g_exclusiveOutput = ReadIniInt(L"General", L"ExclusiveOutput", 0, 0, 1);
     g_outOpt.game.playerLeds = BYTE(g_gh.playerLeds);
     g_ghLoaded.store(true, std::memory_order_release);
-    LogMsg("Config: GameHook Triggers=%d Lightbar=%d PlayerLeds=0x%02X Sdl=%d TitleHook=%d LogEffects=%d Layout=%s "
+    LogMsg("Config: GameHook Triggers=%d Lightbar=%d PlayerLeds=0x%02X Sdl=%d TitleHook=%d LogEffects=%d EffectLogMax=%d Layout=%s "
            "ChainJaxeHook=%d UseRvaHints=%d ApplyRva=0x%llX SlotRva=0x%llX Module=%ls BuildHash=%ls ImageSize=0x%llX PreferNameSec=%d ListModules=%d FallbackExclude=%ls Signature=%s ExclusiveOutput=%d",
-           g_gh.triggers, g_gh.lightbar, g_gh.playerLeds, g_gh.sdl, g_gh.titleHook, g_gh.logEffects,
+           g_gh.triggers, g_gh.lightbar, g_gh.playerLeds, g_gh.sdl, g_gh.titleHook, g_gh.logEffects, g_gh.effectLogMax,
            g_gh.layout == GFX_LAYOUT_FLOATS ? "floats" : "bytes", g_gh.chainJaxe, g_gh.useRvaHints,
            (unsigned long long)g_gh.applyRva, (unsigned long long)g_gh.slotRva, g_gh.module, g_gh.buildHash, (unsigned long long)g_gh.imageSize,
            g_gh.preferNameSec, g_gh.listModules, g_gh.fallbackExclude, g_gh.sig[0] ? "set" : "none", g_exclusiveOutput.load());
@@ -750,7 +752,7 @@ static void InstallConsoleResetHandler() {
 // slot, then swap that one pointer with an interlocked compare-exchange. That
 // slot is the only game memory the bridge ever writes; it is restored on
 // FreeLibrary.
-using PFN_TitleApply = uint8_t(*)(void* pad, const void* list);
+using PFN_TitleApply = uint8_t(*)(void* pad, const void* list, uintptr_t a3, uintptr_t a4); // a3/a4: r8/r9, passed through untouched
 using PFN_TitleKind  = int(*)(const void* object);
 
 static std::atomic<PFN_TitleApply> g_origApply{ nullptr };
@@ -759,7 +761,8 @@ static uintptr_t        g_imgBase = 0, g_imgEnd = 0;
 static PeView           g_pe;
 static std::atomic<bool> g_titleHooked{ false };
 static std::atomic<int>  g_fxLogLines{ 0 };
-constexpr int FX_LOG_CAP = 400;
+static uint64_t g_attachMs = 0; // NowMs() at DLL_PROCESS_ATTACH: effect log times are ms since then
+static uint64_t SinceAttachMs();
 
 // Memory readability via VirtualQuery, with a one-region cache per capture.
 struct ReadableCache {
@@ -780,15 +783,167 @@ struct ReadableCache {
 static bool InImageExec(uintptr_t p) { return p >= g_imgBase && p < g_imgEnd && g_pe.Exec(p - g_imgBase); }
 static bool InImageData(uintptr_t p, size_t n) { return p >= g_imgBase && p + n <= g_imgEnd && g_pe.Data(p - g_imgBase, n); }
 
-static void LogRawEffect(const GameEffect& e, int result) {
-    int n = g_fxLogLines.fetch_add(1, std::memory_order_relaxed);
-    if (n > FX_LOG_CAP) return;
-    if (n == FX_LOG_CAP) { LogMsg("GameHook: effect log cap reached (%d lines)", n); return; }
+static uint64_t SinceAttachMs() { return NowMs() - g_attachMs; }
+
+// Budget for the effect/diagnostic log (EffectLogMax lines per session).
+static bool FxBudget(int lines) {
+    int n = g_fxLogLines.fetch_add(lines, std::memory_order_relaxed);
+    if (n + lines > g_gh.effectLogMax) {
+        if (n <= g_gh.effectLogMax) LogMsg("GameHook: effect log cap reached (EffectLogMax=%d lines)", g_gh.effectLogMax);
+        return false;
+    }
+    return true;
+}
+
+static void LogRawEffect(const GameEffect& e, int result, int dry, const BYTE* out, uintptr_t vt, uintptr_t getter) {
+    if (!FxBudget(1)) return;
     float f[3]; memcpy(f, e.v, sizeof(f));
-    LogMsg("fx kind=%d w8=%u v=%02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X f=%.3f,%.3f,%.3f -> %d",
-           e.kind, e.target, e.v[0], e.v[1], e.v[2], e.v[3], e.v[4], e.v[5], e.v[6], e.v[7],
+    char dec[48] = "";
+    if (out) snprintf(dec, sizeof(dec), " dry=%d out=%02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X", dry,
+                      out[0], out[1], out[2], out[3], out[4], out[5], out[6], out[7], out[8], out[9], out[10]);
+    else snprintf(dec, sizeof(dec), " dry=%d", dry);
+    LogMsg("fx t=%llu kind=%d w8=%u vt=0x%llX get=0x%llX v=%02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X f=%.3f,%.3f,%.3f -> %d%s",
+           (unsigned long long)SinceAttachMs(), e.kind, e.target, (unsigned long long)(vt - g_imgBase), (unsigned long long)(getter - g_imgBase),
+           e.v[0], e.v[1], e.v[2], e.v[3], e.v[4], e.v[5], e.v[6], e.v[7],
            e.v[8], e.v[9], e.v[10], e.v[11], e.v[12], e.v[13], e.v[14], e.v[15],
-           double(f[0]), double(f[1]), double(f[2]), result);
+           double(f[0]), double(f[1]), double(f[2]), result, dec);
+}
+
+// --- LogEffects=2: raw dump of the apply call's arguments ---
+// All reads go through ReadProcessMemory on ourselves (a failed or partial
+// read just returns fewer bytes), so a bad pointer cannot fault.
+static size_t SafeCopy(uintptr_t a, void* dst, size_t n) {
+    if (a < 0x10000 || a > 0x7FFFFFFFFFFFull) return 0;
+    SIZE_T got = 0;
+    ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<LPCVOID>(a), dst, n, &got);
+    return size_t(got);
+}
+
+// 1 = inside the title image, 2 = readable private memory (heap), 3 = inside
+// another loaded image (annotated, not dumped), 0 = not a usable pointer.
+static int ClassifyPtr(uint64_t q, wchar_t* mod, size_t modCch, uintptr_t* modBase) {
+    if (q < 0x10000 || q > 0x7FFFFFFFFFFFull) return 0;
+    if (q >= g_imgBase && q < g_imgEnd) return 1;
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (!VirtualQuery(reinterpret_cast<LPCVOID>(q), &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT) return 0;
+    if (mbi.Type == MEM_IMAGE) {
+        HMODULE m = nullptr;
+        if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                reinterpret_cast<LPCWSTR>(q), &m) || !m) return 0;
+        wchar_t full[MAX_PATH] = L"";
+        GetModuleFileNameW(m, full, MAX_PATH);
+        wcsncpy_s(mod, modCch, PathFileName(full), _TRUNCATE);
+        *modBase = uintptr_t(m);
+        return 3;
+    }
+    if (mbi.Type != MEM_PRIVATE || (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) || (mbi.Protect & 0xFF) == PAGE_EXECUTE) return 0;
+    return 2;
+}
+
+static char   g_grp[24576]; // one dump group (lines separated by '\n'), diagnostics thread only (the game's apply thread)
+static size_t g_grpLen = 0;
+static uint64_t g_grpHash = 0;
+static int    g_grpLines = 0;
+
+static void GrpAdd(const char* fmt, ...) {
+    if (g_grpLen + 700 >= sizeof(g_grp)) return;
+    va_list ap; va_start(ap, fmt);
+    int w = vsnprintf(g_grp + g_grpLen, sizeof(g_grp) - g_grpLen, fmt, ap);
+    va_end(ap);
+    if (w > 0) { g_grpLen += size_t(w); g_grp[g_grpLen++] = '\n'; ++g_grpLines; }
+    g_grp[g_grpLen] = 0;
+}
+
+static void DumpBlock(const char* what, uintptr_t addr, size_t n, int depth, int* follows) {
+    BYTE b[0x80];
+    if (n > sizeof(b)) n = sizeof(b);
+    size_t got = SafeCopy(addr, b, n);
+    char hex[0x80 * 3 + 1]; size_t k = 0;
+    for (size_t i = 0; i < got; ++i) k += size_t(snprintf(hex + k, 4, "%02X ", b[i]));
+    hex[k] = 0;
+    for (size_t i = 0; i < got; ++i) g_grpHash = (g_grpHash ^ b[i]) * 0x100000001B3ull;
+    g_grpHash = (g_grpHash ^ got) * 0x100000001B3ull;
+    char where[64] = "";
+    if (addr >= g_imgBase && addr < g_imgEnd) snprintf(where, sizeof(where), " (title RVA 0x%llX)", (unsigned long long)(addr - g_imgBase));
+    GrpAdd("%s%s addr=0x%llX%s +0x%llX bytes: %s%s", depth ? "    " : "  ", what, (unsigned long long)addr, where, (unsigned long long)got, hex, got < n ? "(short read)" : "");
+    // Qwords that point somewhere interesting.
+    char note[512]; size_t nl = 0; note[0] = 0;
+    for (size_t o = 0; o + 8 <= got; o += 8) {
+        uint64_t q; memcpy(&q, b + o, 8);
+        wchar_t mod[64] = L""; uintptr_t mb = 0;
+        int cls = ClassifyPtr(q, mod, 64, &mb);
+        if (!cls) continue;
+        if (cls == 3 && nl + 120 < sizeof(note))
+            nl += size_t(snprintf(note + nl, sizeof(note) - nl, " +0x%llX->%ls+0x%llX", (unsigned long long)o, mod, (unsigned long long)(q - mb)));
+        else if (cls == 1 && nl + 80 < sizeof(note))
+            nl += size_t(snprintf(note + nl, sizeof(note) - nl, " +0x%llX->title+0x%llX", (unsigned long long)o, (unsigned long long)(q - g_imgBase)));
+        else if (cls == 2 && nl + 60 < sizeof(note))
+            nl += size_t(snprintf(note + nl, sizeof(note) - nl, " +0x%llX->heap", (unsigned long long)o));
+        if (depth == 0 && follows && *follows > 0 && (cls == 1 || cls == 2)) {
+            --*follows;
+            char tag[48]; snprintf(tag, sizeof(tag), "follow +0x%llX", (unsigned long long)o);
+            DumpBlock(tag, uintptr_t(q), 0x40, 1, nullptr);
+        }
+    }
+    if (nl) GrpAdd("%s  pointers:%s", depth ? "    " : "  ", note);
+}
+
+// Logs one group when its bytes changed and its key has not logged for 200 ms.
+struct DiagKey { uint64_t hash = 0, lastMs = 0; bool any = false; };
+static void EmitGroup(DiagKey& k, const char* title) {
+    uint64_t now = SinceAttachMs();
+    bool changed = !k.any || k.hash != g_grpHash;
+    if (!changed || (k.any && now - k.lastMs < 200)) return;
+    if (!FxBudget(g_grpLines + 1)) return;
+    k.any = true; k.hash = g_grpHash; k.lastMs = now;
+    LogMsg("diag t=%llu %s", (unsigned long long)now, title);
+    for (char* p = g_grp; *p;) {
+        char* e = strchr(p, '\n'); if (!e) break;
+        *e = 0; LogMsg("%s", p); p = e + 1;
+    }
+}
+static void GrpReset() { g_grpLen = 0; g_grp[0] = 0; g_grpHash = 0xCBF29CE484222325ull; g_grpLines = 0; }
+
+// Dumps rcx/rdx/r8/r9 as the apply hook received them, and each effect object.
+static void DiagApplyCall(void* pad, const void* list, uintptr_t a3, uintptr_t a4) {
+    static SRWLOCK diagLock = SRWLOCK_INIT; // the dump buffers are shared; skip the call if another thread is dumping
+    if (!TryAcquireSRWLockExclusive(&diagLock)) return;
+    static DiagKey keys[4 + 8];
+    const uintptr_t args[4] = { uintptr_t(pad), uintptr_t(list), a3, a4 };
+    static const char* names[4] = { "rcx(pad)", "rdx(list)", "r8", "r9" };
+    for (int i = 0; i < 4; ++i) {
+        GrpReset();
+        BYTE probe[8];
+        if (SafeCopy(args[i], probe, 8) == 8) {
+            int follows = 4;
+            DumpBlock(names[i], args[i], 0x80, 0, &follows);
+        } else {
+            g_grpHash = (g_grpHash ^ args[i]) * 0x100000001B3ull;
+            GrpAdd("  %s = 0x%llX (not a readable pointer)", names[i], (unsigned long long)args[i]);
+        }
+        char title[64]; snprintf(title, sizeof(title), "arg %s", names[i]);
+        EmitGroup(keys[i], title);
+    }
+    ReadableCache rc;
+    const void* const* objs = nullptr; uint32_t count = 0;
+    if (!list || !rc.Check(list, 16)) { ReleaseSRWLockExclusive(&diagLock); return; }
+    memcpy(&objs, list, sizeof(objs)); memcpy(&count, static_cast<const BYTE*>(list) + 8, sizeof(count));
+    if (!objs || count == 0 || count > 64) { ReleaseSRWLockExclusive(&diagLock); return; }
+    for (uint32_t i = 0; i < count && i < 8; ++i) {
+        uintptr_t op = 0;
+        if (SafeCopy(uintptr_t(objs) + i * 8, &op, 8) != 8 || !op) continue;
+        GrpReset();
+        uintptr_t vt = 0, g1 = 0;
+        SafeCopy(op, &vt, 8);
+        if (vt) SafeCopy(vt + 8, &g1, 8);
+        char title[160];
+        snprintf(title, sizeof(title), "effect object #%u of %u: vtable RVA 0x%llX, vtable[1] RVA 0x%llX", i, count,
+                 (unsigned long long)(vt >= g_imgBase ? vt - g_imgBase : 0), (unsigned long long)(g1 >= g_imgBase ? g1 - g_imgBase : 0));
+        int follows = 4;
+        DumpBlock("object", op, 0x80, 0, &follows);
+        EmitGroup(keys[4 + i], title);
+    }
+    ReleaseSRWLockExclusive(&diagLock);
 }
 
 // Reads the effect list the title passed to apply. Every pointer is checked
@@ -801,7 +956,10 @@ static void CaptureTitleEffects(const void* list) {
     memcpy(&count, static_cast<const BYTE*>(list) + 8, sizeof(count));
     if (!objs || count == 0 || count > 64 || !rc.Check(objs, size_t(count) * sizeof(void*))) return;
     bool changed = false;
-    static uint64_t s_lastSig[64]; static int s_lastSigN = 0; // de-dup for LogEffects (game thread only)
+    // LogEffects: one log line per changed object, at most every 100 ms per (kind, side, vtable), but always the first.
+    struct Seen { uint64_t sig = 0, ms = 0; uint32_t key = 0; };
+    static Seen seen[64]; static int seenN = 0; // game thread only
+    static bool sideNote = false;
     for (uint32_t i = 0; i < count; ++i) {
         const BYTE* obj = static_cast<const BYTE*>(objs[i]);
         if (!obj || !rc.Check(obj, 0x20)) continue;
@@ -822,22 +980,46 @@ static void CaptureTitleEffects(const void* list) {
             ReleaseSRWLockExclusive(&g_gameLock);
         }
         if (g_gh.logEffects) {
+            if (!sideNote && g_gh.layout == GFX_LAYOUT_BYTES && e.target <= 1) {
+                sideNote = true;
+                LogMsg("GameHook: note: effect objects carry side %u at +8 (0/1), not 2/3/4 as Layout=bytes expects; this looks like Layout=floats", e.target);
+            }
+            // What the decode would do, without touching the live overlay.
+            GameOverlay scratch;
+            int dry = ApplyGameEffect(scratch, e, g_gh.layout, true, true);
+            const BYTE* out = scratch.ltSet ? scratch.lt : (scratch.rtSet ? scratch.rt : nullptr);
             uint64_t sig = uint64_t(uint32_t(e.kind)) * 0x9E3779B97F4A7C15ull ^ (uint64_t(e.target) << 40);
             for (int k = 0; k < 16; ++k) sig = (sig ^ e.v[k]) * 0x100000001B3ull;
-            bool seen = false;
-            for (int k = 0; k < s_lastSigN; ++k) if (s_lastSig[k] == sig) { seen = true; break; }
-            if (!seen) {
-                s_lastSig[s_lastSigN < 64 ? s_lastSigN++ : int(sig % 64)] = sig;
-                LogRawEffect(e, r);
+            uint32_t key = uint32_t(e.kind) * 31u + e.target * 7u + uint32_t(vt >> 4) + (ParamsLookLikePointers(e.v) ? 1u : 0u);
+            Seen* s = nullptr;
+            for (int k = 0; k < seenN; ++k) if (seen[k].key == key) { s = &seen[k]; break; }
+            uint64_t now = SinceAttachMs();
+            if (!s && seenN < 64) { s = &seen[seenN++]; s->key = key; s->sig = 0; s->ms = 0; }
+            if (s && (s->ms == 0 || (s->sig != sig && now - s->ms >= 100))) {
+                s->sig = sig; s->ms = now ? now : 1;
+                LogRawEffect(e, r, dry, out, vt, getter);
             }
         }
     }
     if (changed) g_gameSeq.fetch_add(1, std::memory_order_release);
 }
 
-static uint8_t TitleApplyHook(void* pad, const void* list) {
+static uint8_t TitleApplyHook(void* pad, const void* list, uintptr_t a3, uintptr_t a4) {
     PFN_TitleApply orig = g_origApply.load(std::memory_order_acquire);
-    uint8_t result = orig ? orig(pad, list) : 0;
+    uint8_t result = orig ? orig(pad, list, a3, a4) : 0;
+    if (g_gh.logEffects) {
+        static uintptr_t seenVt[8]; static int seenVtN = 0;
+        uintptr_t pv = 0; SafeCopy(uintptr_t(pad), &pv, 8);
+        bool known = false;
+        for (int i = 0; i < seenVtN; ++i) if (seenVt[i] == pv) known = true;
+        if (!known && seenVtN < 8 && FxBudget(1)) {
+            seenVt[seenVtN++] = pv;
+            LogMsg("GameHook: apply called t=%llu pad=0x%llX pad vtable RVA 0x%llX list=0x%llX r8=0x%llX r9=0x%llX", (unsigned long long)SinceAttachMs(),
+                   (unsigned long long)uintptr_t(pad), (unsigned long long)(pv >= g_imgBase ? pv - g_imgBase : 0), (unsigned long long)uintptr_t(list),
+                   (unsigned long long)a3, (unsigned long long)a4);
+        }
+        if (g_gh.logEffects >= 2) DiagApplyCall(pad, list, a3, a4);
+    }
     CaptureTitleEffects(list);
     return result;
 }
@@ -1844,6 +2026,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID lpReserved) {
     if (reason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(hModule);
         g_hModule = hModule;
+        g_attachMs = NowMs();
         RotateLogOnLaunch();
         LogMsg("DualSenseBridge loaded");
         PatchAllModules();

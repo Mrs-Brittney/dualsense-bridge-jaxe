@@ -726,6 +726,40 @@ static void TestImageIdentity() {
     CHECK(ImageIdentity(FakeRead, &f, 0x2000, out, 0) == 0, "zero capacity: 0");
 }
 
+// The 038eb11 field samples (GTA6 1.0.2.1 under jaxe): every object reported kind 0,
+// side (+8) 0 or 1, and two shapes of the 16 bytes at +0x10.
+static GameEffect FieldFx(uint32_t side, int kind, std::initializer_list<unsigned> bytes) {
+    GameEffect e; e.target = side; e.kind = kind; int i = 0;
+    for (unsigned b : bytes) e.v[i++] = BYTE(b);
+    return e;
+}
+static void TestFieldEffects() {
+    // Shape 1: v=00 00 XX 3E/3F 72 00 00 00 02 00 00 00 02 00 00 00: a float level (0.3-0.86) then small ints.
+    GameEffect a = FieldFx(0, 0, { 0x00, 0x00, 0x99, 0x3E, 0x72, 0, 0, 0, 0x02, 0, 0, 0, 0x02, 0, 0, 0 });
+    GameEffect b = FieldFx(0, 0, { 0x00, 0x00, 0x58, 0x3F, 0x72, 0, 0, 0, 0x02, 0, 0, 0, 0x02, 0, 0, 0 });
+    // The first logged line: all-zero level, +0x14 = 0x0201.
+    GameEffect z = FieldFx(0, 0, { 0, 0, 0, 0, 0x01, 0x02, 0, 0, 0x02, 0, 0, 0, 0x02, 0, 0, 0 });
+    // Shape 2: v=00 00 XX 3C/3D/3E FA 7F 00 00 90 0A A9 05 FA 7F 00 00 with side 1: two DLL pointers, not floats.
+    GameEffect p = FieldFx(1, 0, { 0x00, 0x00, 0xA0, 0x3C, 0xFA, 0x7F, 0, 0, 0x90, 0x0A, 0xA9, 0x05, 0xFA, 0x7F, 0, 0 });
+    float fa, fb; memcpy(&fa, a.v, 4); memcpy(&fb, b.v, 4);
+    CHECK(fa > 0.29f && fa < 0.31f && fb > 0.83f && fb < 0.87f, "bytes 2-3 are the top half of a full f32 at +0x10 (%.3f, %.3f)", double(fa), double(fb));
+    CHECK(!ParamsLookLikePointers(a.v) && !ParamsLookLikePointers(b.v) && !ParamsLookLikePointers(z.v) && ParamsLookLikePointers(p.v),
+          "shape 2 is pointer-shaped, shape 1 and the first line are not");
+    GameOverlay ov; BYTE ref[11];
+    CHECK(ApplyGameEffect(ov, a, GFX_LAYOUT_FLOATS, true, true) == GFX_TRIGGER && ov.ltSet && !ov.rtSet, "floats: shape 1 side 0 -> a left-trigger vibration");
+    EncodeVibration(ref, 0, LevelFrom01(fa), 30 + int(fa * 40.0f + 0.5f)); CHECK(memcmp(ov.lt, ref, 11) == 0 && ov.lt[0] == 0x26, "floats: level %.3f -> vibration bytes", double(fa));
+    CHECK(ApplyGameEffect(ov, b, GFX_LAYOUT_FLOATS, true, true) == GFX_TRIGGER, "floats: the 0.86 level decodes");
+    GameOverlay before = ov;
+    CHECK(ApplyGameEffect(ov, p, GFX_LAYOUT_FLOATS, true, true) == GFX_NOT_PARAMS && memcmp(&before, &ov, sizeof(ov)) == 0 && !ov.rtSet,
+          "floats: shape 2 is refused and changes nothing");
+    CHECK(ApplyGameEffect(ov, z, GFX_LAYOUT_FLOATS, true, true) == GFX_IGNORED, "floats: the zero-level first line is no effect");
+    // The old default: Layout=bytes only knows sides 2/3/4, so every field object was unknown/ignored.
+    GameOverlay ob;
+    CHECK(ApplyGameEffect(ob, a, GFX_LAYOUT_BYTES, true, true) == GFX_UNKNOWN && ApplyGameEffect(ob, p, GFX_LAYOUT_BYTES, true, true) == GFX_UNKNOWN &&
+          !ob.ltSet && !ob.rtSet, "bytes layout: the field samples (side 0/1) decode to nothing");
+    CHECK(ApplyGameEffect(ob, a, GFX_LAYOUT_FLOATS, false, true) == GFX_IGNORED, "Triggers=0 still ignores everything");
+}
+
 int main() {
     TestLegacyUsbIdentical();
     TestBluetoothFraming();
@@ -741,6 +775,7 @@ int main() {
     TestNotch();
     TestHaptics();
     TestTitleSelection();
+    TestFieldEffects();
     TestImageIdentity();
     if (g_fails) { printf("FAILED: %d checks, %d failed\n", g_checks, g_fails); return 1; }
     printf("ALL PASS: %d checks, 0 failed\n", g_checks);

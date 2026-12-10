@@ -789,7 +789,16 @@ struct GameEffect {
     BYTE     v[16] = {}; // bytes from +0x10
 };
 
-enum GameEffectResult { GFX_IGNORED = 0, GFX_TRIGGER = 1, GFX_LIGHT = 2, GFX_REFUSED = -1, GFX_UNKNOWN = -2 };
+enum GameEffectResult { GFX_IGNORED = 0, GFX_TRIGGER = 1, GFX_LIGHT = 2, GFX_REFUSED = -1, GFX_UNKNOWN = -2, GFX_NOT_PARAMS = -3 };
+
+// Field data (GTA6 1.0.2.1 under jaxe): some objects reported as kind 0 hold
+// pointers at +0x10/+0x18 instead of float parameters (bytes 4-7 = 0x00007Fxx,
+// the high half of a user-mode DLL address). A float level never looks like
+// that, so such an object is not decoded as one.
+static inline bool ParamsLookLikePointers(const BYTE* v) {
+    uint32_t hi; memcpy(&hi, v + 4, 4);
+    return hi >= 0x7000u && hi <= 0x7FFFu;
+}
 
 // Layout=bytes: one trigger effect into `out`. False (out untouched) for an
 // unknown kind or a parameter the encoder refuses.
@@ -861,6 +870,7 @@ static inline int ApplyGameEffect(GameOverlay& ov, const GameEffect& e, int layo
     if (layout == GFX_LAYOUT_FLOATS) {
         if (!triggers) return GFX_IGNORED;
         if (!KnownFloatKind(e.kind)) return GFX_UNKNOWN;
+        if (ParamsLookLikePointers(e.v)) return GFX_NOT_PARAMS;
         BYTE blk[11];
         int r = EncodeFloatTrigger(blk, e.kind, e.v);
         if (r < 0) return GFX_REFUSED;
