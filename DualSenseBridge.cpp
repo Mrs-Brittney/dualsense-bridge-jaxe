@@ -6,6 +6,7 @@
 #include <setupapi.h>
 #include <xinput.h>
 #include <cstdint>
+#include <cstdarg>
 #include <cstdio>
 #include <cstring>
 #include <atomic>
@@ -42,6 +43,56 @@ static void LogMsg(const char* fmt, ...) {
         fprintf(f, "\n");
         fclose(f);
     }
+}
+
+// Event lines (heavy rumble, tuned-profile events) are capped per process so the
+// log cannot grow without bound during a long session. Startup/connection lines
+// are not capped.
+constexpr int LOG_EVENT_LINE_CAP = 200;
+static std::atomic<int> g_eventLinesLogged{ 0 };
+
+static bool LogEventAllowed() {
+    if (g_eventLinesLogged.load(std::memory_order_relaxed) > LOG_EVENT_LINE_CAP) return false;
+    int n = g_eventLinesLogged.fetch_add(1, std::memory_order_relaxed);
+    if (n < LOG_EVENT_LINE_CAP) return true;
+    if (n == LOG_EVENT_LINE_CAP) {
+        LogMsg("Event log cap reached (%d lines); further event lines suppressed this session", LOG_EVENT_LINE_CAP);
+    }
+    return false;
+}
+
+// Rotate DualSenseBridge.log -> DualSenseBridge.log.old once per jaxe launch.
+// Called from DllMain before the first log line. Only kernel32 calls (no CRT,
+// no thread waits), so it is safe under the loader lock.
+//
+// Scheme: a session-wide named mutex (Local\ = this logon session). The first
+// process that creates it rotates; any process that loads the .asi while another
+// holder is still alive (e.g. launcher + game) just appends to the same log.
+// The handle is intentionally kept open for the life of the process. If the
+// launcher has already exited when the game loads, the mutex is gone, so a
+// freshness check also skips rotation when the log was written in the last
+// LOG_ROTATE_FRESH_SECONDS (i.e. the same launch is still in progress).
+constexpr ULONGLONG LOG_ROTATE_FRESH_SECONDS = 10;
+
+static void RotateLogOnLaunch() {
+    HANDLE mtx = CreateMutexW(nullptr, FALSE, L"Local\\DualSenseBridge.LogRotate");
+    if (!mtx) return;                                  // can't coordinate: append as before
+    if (GetLastError() == ERROR_ALREADY_EXISTS) return; // another loader in this launch owns rotation
+
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    if (!GetFileAttributesExW(L"DualSenseBridge.log", GetFileExInfoStandard, &fad)) return; // nothing to rotate
+
+    FILETIME nowFt{};
+    GetSystemTimeAsFileTime(&nowFt);
+    ULARGE_INTEGER now{}, last{};
+    now.LowPart  = nowFt.dwLowDateTime;  now.HighPart  = nowFt.dwHighDateTime;
+    last.LowPart = fad.ftLastWriteTime.dwLowDateTime; last.HighPart = fad.ftLastWriteTime.dwHighDateTime;
+    if (now.QuadPart > last.QuadPart &&
+        (now.QuadPart - last.QuadPart) < LOG_ROTATE_FRESH_SECONDS * 10000000ULL) {
+        return; // written moments ago by an earlier loader of this same launch
+    }
+
+    MoveFileExW(L"DualSenseBridge.log", L"DualSenseBridge.log.old", MOVEFILE_REPLACE_EXISTING);
 }
 
 #include "DualSenseCore.h"
@@ -314,7 +365,7 @@ static DWORD WINAPI RumbleWriterThread(LPVOID) {
 
         if (lMot >= 150 || rMot >= 150) {
             int n = g_eventLogCount.fetch_add(1) + 1;
-            if ((n % 10) == 1) {
+            if ((n % 10) == 1 && LogEventAllowed()) {
                 LogMsg("SDL_RumbleGamepad heavy #%d: L=%u R=%u", n, lMot, rMot);
             }
         }
@@ -374,6 +425,7 @@ static DWORD WINAPI HidPollThread(LPVOID) {
 BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(hModule);
+        RotateLogOnLaunch();
         LogMsg("DualSenseBridge loaded");
         PatchAllModules();
         CreateThread(nullptr, 0, HidPollThread, nullptr, 0, nullptr);
